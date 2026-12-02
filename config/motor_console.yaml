@@ -112,7 +112,14 @@ mit_kd_max: 5.0
 #   firmware    : 识别不到具体固件主版本时使用的默认固件
 #   firmware_v0 : 已识别当前电机为 0.x 程序/配置版本时使用的固件
 #   firmware_v1 : 已识别当前电机为 1.x 程序/配置版本时使用的固件
-#   mit_*    : 该型号的 MIT 打包/解包范围
+#   mit_*     : 该型号的 MIT 打包/解包范围
+#   control_inertia: 输出轴等效转动惯量 (kg·m²)，夹爪用 N/(mm/s²) 的等效惯性
+#   control_viscous_friction: 输出轴粘滞摩擦系数 B (N·m·s/rad)，夹爪用 N/(mm/s)
+#   速度 PI: Kp = 2 * J * xi * wn - B, Ki = J * wn^2，wn 单位为 rad/s。
+#   B 须 >= 0 且计算后的 Kp 须 > 0；旧配置未填写 B 时默认为 0。
+#   control_pos_time_constant_s 和 control_pos_kp 决定位置 Kd = tau * Kp - 1。
+#   两种闭环模式共用 control_max_torque。
+#   control_max_vel 仅限制位置外环输出；关节用 rad/s、N·m，夹爪用 mm/s、N
 #
 # 目前主要使用 50、50L、70、85 四个型号，另提供 50_hand 夹爪型号：
 #   50/50L/70 的 Kd 范围 [0,5]
@@ -136,6 +143,14 @@ motor_types:
     mit_t_max: 40.0
     mit_kp_max: 500.0
     mit_kd_max: 5.0
+    control_inertia: 0.00424198
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 15.0
   - type: "50_hand"
     firmware: bxi_motor_50_hand.bin
     firmware_v0: bxi_motor_50_hand.bin
@@ -148,6 +163,14 @@ motor_types:
     mit_t_max: 16.0
     mit_kp_max: 500.0
     mit_kd_max: 5.0
+    control_inertia: 0.00424198
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 15.0
   - type: "50L_hand"
     firmware: bxi_motor_50L_hand.bin
     firmware_v0: bxi_motor_50L_hand.bin
@@ -160,6 +183,14 @@ motor_types:
     mit_t_max: 24.0
     mit_kp_max: 500.0
     mit_kd_max: 5.0
+    control_inertia: 0.00524292
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 15.0
   - type: "50L"
     firmware: bxi_motor_50L.bin
     firmware_v0: bxi_motor_50L_v0.1.2.bin
@@ -172,6 +203,14 @@ motor_types:
     mit_t_max: 40.0
     mit_kp_max: 500.0
     mit_kd_max: 5.0
+    control_inertia: 0.00524292
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 15.0
   - type: "70"
     firmware: bxi_motor_70.bin
     firmware_v0: bxi_motor_70_v0.1.2.bin
@@ -184,6 +223,14 @@ motor_types:
     mit_t_max: 80.0
     mit_kp_max: 500.0
     mit_kd_max: 5.0
+    control_inertia: 0.0137351
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.720000000
+    control_pos_kp: 1.5
+    control_max_vel: 8.0
+    control_max_torque: 15.0
   - type: "85"
     firmware: bxi_motor_85.bin
     firmware_v0: bxi_motor_85_v0.1.2.bin
@@ -196,3 +243,11 @@ motor_types:
     mit_t_max: 160.0
     mit_kp_max: 500.0
     mit_kd_max: 20.0
+    control_inertia: 0.044688
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 150.0

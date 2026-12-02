@@ -754,6 +754,444 @@ static int console_motor_set(flash_state *state, int argc, char **argv)
     }
 }
 
+enum {
+    CONSOLE_CONTROL_PERIOD_US = 1000u,
+    CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US = 50000u,
+    CONSOLE_CONTROL_REPORT_PERIOD_US = 100000u,
+    CONSOLE_CONTROL_MAX_DURATION_MS = 600000u,
+};
+
+typedef struct
+{
+    bool position_mode;
+    float target;
+    float sine_amplitude;
+    double sine_rate_rad_s;
+    motor_control_gains gains;
+    float max_velocity;
+    float max_torque;
+    unsigned int duration_ms;
+} console_control_config;
+
+static void console_control_sleep_until(uint64_t deadline_us)
+{
+    struct timespec deadline;
+
+    deadline.tv_sec = (time_t)(deadline_us / 1000000ULL);
+    deadline.tv_nsec = (long)(deadline_us % 1000000ULL) * 1000L;
+    while (!stop_requested &&
+           clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL) == EINTR) {
+    }
+}
+
+static bool console_control_feedback(flash_state *state,
+                                      const motor_map_entry *motor,
+                                      uint64_t since_us,
+                                      rx_can_frame *latest)
+{
+    rx_can_frame frame;
+    bool found = false;
+
+    for (size_t i = 0u; i < FRAME_RING_SIZE &&
+         frame_ring_pop(&state->frames, &frame, 0u); i++) {
+        if (frame.monotonic_us >= since_us && frame.bus == motor->bus &&
+            mit_reply_frame_matches(&frame, motor->id)) {
+            *latest = frame;
+            since_us = frame.monotonic_us;
+            found = true;
+        }
+    }
+    return found;
+}
+
+static float console_control_torque(const console_control_config *config,
+                                     const bxi_motor_reply *reply,
+                                     double target,
+                                     double velocity_feedforward,
+                                     double dt,
+                                     double *integral,
+                                     double *target_velocity)
+{
+    double error;
+    double proportional;
+    double output;
+    double increment;
+
+    *target_velocity = target;
+    if (config->position_mode) {
+        /* For a fixed target, the reference velocity is zero. */
+        *target_velocity = velocity_feedforward +
+                           config->gains.position_kp * (target - reply->position) +
+                           config->gains.position_kd * (velocity_feedforward - reply->velocity);
+        *target_velocity = fmin(fmax(*target_velocity, -config->max_velocity), config->max_velocity);
+    }
+
+    error = *target_velocity - reply->velocity;
+    proportional = config->gains.velocity_kp * error;
+    output = proportional + *integral;
+    increment = config->gains.velocity_ki * error * dt;
+    /* Stop integrating into saturation, but allow the integral to unwind. */
+    increment = fmax(increment, fmin(0.0, -config->max_torque - output));
+    increment = fmin(increment, fmax(0.0, config->max_torque - output));
+    *integral = fmin(fmax(*integral + increment, -config->max_torque), config->max_torque);
+    return (float)fmin(fmax(proportional + *integral, -config->max_torque), config->max_torque);
+}
+
+static int console_run_closed_loop(flash_state *state,
+                                    const motor_map_entry *motor,
+                                    size_t slot,
+                                    const console_control_config *config)
+{
+    bool sine_mode = config->sine_amplitude > 0.0f;
+    const char *name = sine_mode ? "position_sine" : (config->position_mode ? "position" : "speed");
+    const char *failure = NULL;
+    bool mit_aux_enabled = state->motors[slot].mit_aux_enabled;
+    unsigned int old_bus = state->bus;
+    unsigned int old_id = state->boot_id;
+    bxi_motor_limits old_limits = state->limits;
+    bool old_monitor = state->show_can_output;
+    bool old_input = state->show_motor_input;
+    uint64_t sent_us;
+    uint64_t next_tick_us;
+    uint64_t start_us = 0u;
+    uint64_t end_us = 0u;
+    uint64_t next_report_us = 0u;
+    uint64_t last_feedback_us = 0u;
+    unsigned int updates = 0u;
+    double integral = 0.0;
+    double center = config->target;
+    double target_velocity = 0.0;
+    float torque = 0.0f;
+    bxi_motor_reply reply = {0};
+
+    printf("%s: start index=%02u bus=%u id=%u duration_ms=%u period_ms=%u vel_kp=%g vel_ki=%g",
+           name, motor->index, motor->bus, motor->id, config->duration_ms,
+           CONSOLE_CONTROL_PERIOD_US / 1000u, config->gains.velocity_kp, config->gains.velocity_ki);
+    if (sine_mode) {
+        printf(" amplitude=%g freq_hz=%g", config->sine_amplitude,
+               config->sine_rate_rad_s / (2.0 * M_PI));
+    } else {
+        printf(" target=%g", config->target);
+    }
+    printf("\n");
+    state->show_can_output = false;
+    state->show_motor_input = false;
+    console_use_motor(state, motor);
+    frame_ring_clear(&state->frames);
+
+    sent_us = monotonic_time_us();
+    next_tick_us = sent_us + CONSOLE_CONTROL_PERIOD_US;
+    if (send_debug_mit(state, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) != 0) {
+        failure = "send_error";
+    }
+    while (failure == NULL && !stop_requested) {
+        rx_can_frame frame;
+        uint64_t now_us;
+        double target = config->target;
+        double velocity_feedforward = 0.0;
+        double dt;
+        int unpack_ret;
+
+        console_control_sleep_until(end_us != 0u && end_us < next_tick_us ? end_us : next_tick_us);
+        now_us = monotonic_time_us();
+        if (stop_requested || (end_us != 0u && now_us >= end_us)) {
+            break;
+        }
+        next_tick_us += CONSOLE_CONTROL_PERIOD_US;
+        if (next_tick_us <= now_us) {
+            next_tick_us = now_us + CONSOLE_CONTROL_PERIOD_US;
+        }
+        if (now_us - sent_us >= CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US) {
+            failure = "feedback_timeout";
+            break;
+        }
+        if (!console_control_feedback(state, motor, sent_us, &frame)) {
+            continue;
+        }
+
+        if (mit_aux_enabled) {
+            unpack_ret = bxi_motor_unpack_reply(frame.data, frame.len, &state->limits, &reply);
+        } else {
+            unpack_ret = bxi_motor_unpack_reply_legacy_ntc(frame.data, frame.len, &state->limits, &reply);
+        }
+        if (unpack_ret != 0 || !isfinite(reply.position) || !isfinite(reply.velocity)) {
+            failure = "invalid_feedback";
+            break;
+        }
+        if (reply.aux_valid && reply.aux_payload_valid && reply.aux_id == 0x7u &&
+            (reply.aux_payload & (1u << 4)) == 0u) {
+            failure = "not_enabled";
+            break;
+        }
+        if (end_us == 0u) {
+            if (sine_mode) {
+                center = reply.position;
+                if (center - config->sine_amplitude < state->limits.p_min ||
+                    center + config->sine_amplitude > state->limits.p_max) {
+                    printf("position_sine: center=%g amplitude=%g p=[%g,%g]\n",
+                           center, config->sine_amplitude, state->limits.p_min, state->limits.p_max);
+                    failure = "trajectory_out_of_range";
+                    break;
+                }
+                printf("position_sine: center=%g\n", center);
+            }
+            start_us = now_us;
+            end_us = start_us + (uint64_t)config->duration_ms * 1000ULL;
+        }
+        if (sine_mode) {
+            double phase = config->sine_rate_rad_s * ((now_us - start_us) / 1000000.0);
+
+            target = center + config->sine_amplitude * sin(phase);
+            velocity_feedforward = config->sine_amplitude * config->sine_rate_rad_s * cos(phase);
+        }
+        dt = last_feedback_us == 0u ? 0.0 : (frame.monotonic_us - last_feedback_us) / 1000000.0;
+        torque = console_control_torque(config, &reply, target, velocity_feedforward, dt,
+                                        &integral, &target_velocity);
+        last_feedback_us = frame.monotonic_us;
+
+        sent_us = monotonic_time_us();
+        if (stop_requested || sent_us >= end_us) {
+            break;
+        }
+        if (sent_us - last_feedback_us >= CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US) {
+            failure = "feedback_timeout";
+            break;
+        }
+        if (send_debug_mit(state, 0.0f, 0.0f, 0.0f, 0.0f, torque) != 0) {
+            failure = "send_error";
+            break;
+        }
+        updates++;
+        if (sent_us >= next_report_us) {
+            printf("[motor%02u]: elapsed_ms=%llu pos=%g vel=%g target_vel=%g torque_cmd=%g torque=%g",
+                   motor->index, (unsigned long long)((sent_us - start_us) / 1000ULL),
+                   reply.position, reply.velocity, target_velocity, torque, reply.torque);
+            if (sine_mode) {
+                printf(" target_pos=%g trajectory_vel=%g", target, velocity_feedforward);
+            }
+            printf("\n");
+            next_report_us = sent_us + CONSOLE_CONTROL_REPORT_PERIOD_US;
+        }
+    }
+
+    sent_us = monotonic_time_us();
+    if (send_debug_mit(state, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) != 0) {
+        if (failure == NULL) {
+            failure = "zero_torque_send_error";
+        }
+    } else if (failure == NULL && !stop_requested) {
+        rx_can_frame frame;
+        uint64_t deadline_us = sent_us + CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US;
+        bool received = false;
+
+        while (!stop_requested && monotonic_time_us() < deadline_us) {
+            if (console_control_feedback(state, motor, sent_us, &frame)) {
+                received = frame.monotonic_us < deadline_us;
+                break;
+            }
+            console_control_sleep_until(monotonic_time_us() + 1000u);
+        }
+        if (!stop_requested && !received) {
+            failure = "zero_torque_feedback_timeout";
+        }
+    }
+    if (failure != NULL || stop_requested) {
+        printf("[motor%02u]: %s\n", motor->index,
+               failure != NULL ? failure : "interrupted");
+        console_send_special(state, (int)slot, BXI_MOTOR_CMD_DISABLE, "mit_disable_single");
+    }
+
+    state->bus = old_bus;
+    state->boot_id = old_id;
+    state->limits = old_limits;
+    update_boot_ids(state);
+    state->show_can_output = old_monitor;
+    state->show_motor_input = old_input;
+    printf("%s: done index=%02u updates=%u result=%s\n",
+           name, motor->index, updates, failure != NULL || stop_requested ? "failed" : "success");
+    return failure != NULL || stop_requested ? -1 : 0;
+}
+
+static int console_load_closed_loop_defaults(const flash_state *state,
+                                             const motor_map_entry *motor,
+                                             console_control_config *config)
+{
+    motor_map_config file_config;
+    const motor_type_config *type;
+    const motor_type_control *control;
+
+    if (load_motor_map_config(state->config_path, &file_config) != 0) {
+        return -1;
+    }
+    type = find_type_config(&file_config, motor->type);
+    if (type == NULL || !motor_type_control_gains(&type->control, &config->gains)) {
+        fprintf(stderr, "%s: %s %s\n", state->config_path,
+                console_text(state, "缺少闭环参数，电机型号", "missing closed-loop parameters for motor type"),
+                motor->type);
+        return -1;
+    }
+
+    control = &type->control;
+    config->max_velocity = control->max_velocity;
+    config->max_torque = control->max_torque;
+    return 0;
+}
+
+static int console_run_motor_control(flash_state *state, const motor_map_entry *motor,
+                                     size_t slot, const console_control_config *config)
+{
+    const bxi_motor_limits *limits = limits_for_entry(state, motor);
+    bool position_mode = config->position_mode;
+
+    if (!isfinite(config->target) ||
+        config->duration_ms < CONSOLE_CONTROL_PERIOD_US / 1000u ||
+        config->duration_ms > CONSOLE_CONTROL_MAX_DURATION_MS ||
+        (position_mode && ((config->sine_amplitude == 0.0f &&
+                            (config->target < limits->p_min || config->target > limits->p_max)) ||
+                           !isfinite(config->max_velocity) || config->max_velocity <= 0.0f ||
+                           config->max_velocity > fminf(-limits->v_min, limits->v_max) ||
+                           config->sine_amplitude * config->sine_rate_rad_s > config->max_velocity)) ||
+        (!position_mode && (config->target < limits->v_min || config->target > limits->v_max)) ||
+        !isfinite(config->max_torque) || config->max_torque <= 0.0f ||
+        config->max_torque > fminf(-limits->t_min, limits->t_max) ||
+        limits->kp_min > 0.0f || limits->kd_min > 0.0f) {
+        printf("[motor%02u]: invalid_control_parameters p=[%g,%g] vel=[%g,%g] torque=[%g,%g]\n",
+               motor->index, limits->p_min, limits->p_max, limits->v_min, limits->v_max,
+               limits->t_min, limits->t_max);
+        return -1;
+    }
+    if (console_require_power(state) != 0) {
+        return -1;
+    }
+    if (!state->motors[slot].enabled) {
+        printf("[motor%02u]: failed bus=%u id=%u reason=not_enabled\n",
+               motor->index, motor->bus, motor->id);
+        return -1;
+    }
+
+    state->control_gains[slot] = config->gains;
+    return console_run_closed_loop(state, motor, slot, config);
+}
+
+static int console_closed_loop(flash_state *state, int argc, char **argv, bool position_mode)
+{
+    console_control_config config = {0};
+    bool use_config = argc == 4;
+    bool set_position_gains = use_config || (position_mode && argc != 6);
+    bool set_velocity_gains = use_config || !position_mode || argc == 10;
+    unsigned int index;
+    size_t slot;
+    const motor_map_entry *motor;
+    const motor_control_gains *saved;
+    int velocity_arg = position_mode ? 5 : 3;
+
+    config.position_mode = position_mode;
+    if ((!use_config && (position_mode ? (argc != 6 && argc != 8 && argc != 10) : argc != 7)) ||
+        console_parse_index_arg(argv[1], &index) != 0 ||
+        parse_float_arg(argv[2], &config.target) != 0 ||
+        (use_config && !isfinite(config.target)) ||
+        parse_uint_arg(argv[argc - 1], &config.duration_ms) != 0 ||
+        (!use_config &&
+         ((set_position_gains && (parse_float_arg(argv[3], &config.gains.position_kp) != 0 ||
+                                 parse_float_arg(argv[4], &config.gains.position_kd) != 0)) ||
+          (set_velocity_gains && (parse_float_arg(argv[velocity_arg], &config.gains.velocity_kp) != 0 ||
+                                 parse_float_arg(argv[velocity_arg + 1], &config.gains.velocity_ki) != 0)) ||
+          (position_mode && parse_float_arg(argv[argc - 3], &config.max_velocity) != 0) ||
+          parse_float_arg(argv[argc - 2], &config.max_torque) != 0))) {
+        printf("%s: %s | %s\n", console_text(state, "用法", "usage"),
+               position_mode ? POSITION_CONTROL_CONFIG_USAGE : SPEED_CONTROL_CONFIG_USAGE,
+               position_mode ? POSITION_CONTROL_USAGE : SPEED_CONTROL_USAGE);
+        return -1;
+    }
+    motor = console_motor_by_index(state, index, &slot);
+    if (motor == NULL) {
+        printf("%s: %02u\n", console_text(state, "未知的电机序号", "unknown motor index"), index);
+        return -1;
+    }
+    if (use_config && console_load_closed_loop_defaults(state, motor, &config) != 0) {
+        return -1;
+    }
+    if (!isfinite(config.gains.position_kp) || config.gains.position_kp < 0.0f ||
+        !isfinite(config.gains.position_kd) || config.gains.position_kd < 0.0f ||
+        !isfinite(config.gains.velocity_kp) || config.gains.velocity_kp < 0.0f ||
+        !isfinite(config.gains.velocity_ki) || config.gains.velocity_ki < 0.0f) {
+        printf("[motor%02u]: %s\n", motor->index,
+               console_text(state, "增益必须为有限的非负数", "gains must be finite and non-negative"));
+        return -1;
+    }
+
+    saved = &state->control_gains[slot];
+    config.gains.position_set = set_position_gains || saved->position_set;
+    config.gains.velocity_set = set_velocity_gains || saved->velocity_set;
+    if (!set_position_gains) {
+        config.gains.position_kp = saved->position_kp;
+        config.gains.position_kd = saved->position_kd;
+    }
+    if (!set_velocity_gains) {
+        config.gains.velocity_kp = saved->velocity_kp;
+        config.gains.velocity_ki = saved->velocity_ki;
+    }
+    if (position_mode && !config.gains.position_set) {
+        printf("[motor%02u]: %s\n", motor->index,
+               console_text(state, "请先用 position 设置位置 Kp/Kd",
+                            "set position Kp/Kd with position first"));
+        return -1;
+    }
+    if (config.duration_ms == 0u) {
+        state->control_gains[slot] = config.gains;
+        if (set_velocity_gains) {
+            printf("speed: gains index=%02u vel_kp=%g vel_ki=%g\n",
+                   motor->index, config.gains.velocity_kp, config.gains.velocity_ki);
+        }
+        if (position_mode) {
+            printf("position: gains index=%02u pos_kp=%g pos_kd=%g\n",
+                   motor->index, config.gains.position_kp, config.gains.position_kd);
+        }
+        return 0;
+    }
+    if (!config.gains.velocity_set) {
+        printf("[motor%02u]: %s\n", motor->index,
+               console_text(state, "请先用 speed 设置速度 Kp/Ki",
+                            "set velocity Kp/Ki with speed first"));
+        return -1;
+    }
+
+    return console_run_motor_control(state, motor, slot, &config);
+}
+
+static int console_position_sine(flash_state *state, int argc, char **argv)
+{
+    console_control_config config = {.position_mode = true};
+    const motor_map_entry *motor;
+    unsigned int index;
+    size_t slot;
+    float frequency_hz;
+
+    if (argc != 5 || console_parse_index_arg(argv[1], &index) != 0 ||
+        parse_float_arg(argv[2], &config.sine_amplitude) != 0 ||
+        parse_float_arg(argv[3], &frequency_hz) != 0 ||
+        parse_uint_arg(argv[4], &config.duration_ms) != 0 ||
+        !isfinite(config.sine_amplitude) || config.sine_amplitude <= 0.0f ||
+        !isfinite(frequency_hz) || frequency_hz <= 0.0f || frequency_hz > 2.0f ||
+        config.duration_ms < CONSOLE_CONTROL_PERIOD_US / 1000u ||
+        config.duration_ms > CONSOLE_CONTROL_MAX_DURATION_MS) {
+        printf("%s: " POSITION_SINE_USAGE "\n", console_text(state, "用法", "usage"));
+        return -1;
+    }
+    motor = console_motor_by_index(state, index, &slot);
+    if (motor == NULL) {
+        printf("%s: %02u\n", console_text(state, "未知的电机序号", "unknown motor index"), index);
+        return -1;
+    }
+    if (console_load_closed_loop_defaults(state, motor, &config) != 0) {
+        return -1;
+    }
+    config.sine_rate_rad_s = 2.0 * M_PI * frequency_hz;
+    config.gains.position_set = true;
+    config.gains.velocity_set = true;
+    return console_run_motor_control(state, motor, slot, &config);
+}
+
 static int console_stand_sine(flash_state *state, int argc, char **argv)
 {
     const unsigned int period_ms = 10u;
@@ -768,7 +1206,7 @@ static int console_stand_sine(flash_state *state, int argc, char **argv)
     bool old_monitor;
     bool old_input;
 
-    if (argc > 1 || (argc >= 2 && parse_float_arg(argv[1], &amplitude) != 0) ||
+    if (argc > 4 || (argc >= 2 && parse_float_arg(argv[1], &amplitude) != 0) ||
         (argc >= 3 && parse_float_arg(argv[2], &frequency) != 0) ||
         (argc >= 4 && parse_uint_arg(argv[3], &duration_ms) != 0)) {
         printf("%s: stand_sine [amplitude] [freq_hz] [duration_ms]\n",

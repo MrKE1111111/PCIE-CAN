@@ -17,6 +17,10 @@ static void console_print_help(bool chinese, bool verbose)
             printf("             mit_enable_single <index00>    mit_disable_single <index00>\n");
             printf("             mit_set <index00> <pos> <torque> <vel> <kp> <kd>    stand_up\n");
             printf("             stand_sine [amplitude] [freq_hz] [duration_ms]\n\n");
+            printf("  闭环调试：  " SPEED_CONTROL_CONFIG_USAGE "    " POSITION_CONTROL_CONFIG_USAGE "\n");
+            printf("             " SPEED_CONTROL_USAGE "\n");
+            printf("             " POSITION_CONTROL_USAGE "\n");
+            printf("             " POSITION_SINE_USAGE "\n\n");
             printf("  寄存器：    reg_read <index00|all> <reg_index> [wait_ms]\n");
             printf("             reg_write <index00|all> <reg_index> <type> <value> [wait_ms]\n");
             printf("             reg_save <index00|all> [wait_ms]    reg_info <index00|all> [wait_ms]\n\n");
@@ -24,6 +28,7 @@ static void console_print_help(bool chinese, bool verbose)
             printf("             flash_all [plan.yaml] [cycle]\n");
             printf("             flash_debug <index00>|<bus0-6 id0-7> <version|firmware.bin> [cycle]\n\n");
             printf("  调试/退出： motor_dbg <index00>    can_dbg <index00> [wait_ms] [passive]\n");
+            printf("             feedback_start <index00>    feedback_stop\n");
             printf("             quit | exit | q | qq\n");
         } else {
             printf("Unified motor console commands (details: help all or -h all):\n");
@@ -34,6 +39,10 @@ static void console_print_help(bool chinese, bool verbose)
             printf("                mit_enable_all    mit_disable_all\n");
             printf("                mit_enable_single <index00>    mit_disable_single <index00>\n");
             printf("                mit_set <index00> <pos> <torque> <vel> <kp> <kd>    stand_up\n\n");
+            printf("  Closed loop:  " SPEED_CONTROL_CONFIG_USAGE "    " POSITION_CONTROL_CONFIG_USAGE "\n");
+            printf("                " SPEED_CONTROL_USAGE "\n");
+            printf("                " POSITION_CONTROL_USAGE "\n");
+            printf("                " POSITION_SINE_USAGE "\n\n");
             printf("  Registers:    reg_read <index00|all> <reg_index> [wait_ms]\n");
             printf("                reg_write <index00|all> <reg_index> <type> <value> [wait_ms]\n");
             printf("                reg_save <index00|all> [wait_ms]    reg_info <index00|all> [wait_ms]\n\n");
@@ -41,6 +50,7 @@ static void console_print_help(bool chinese, bool verbose)
             printf("                flash_all [plan.yaml] [cycle]\n");
                 printf("                flash_debug <index00>|<bus0-6 id0-7> <version|firmware.bin> [cycle]\n\n");
             printf("  Debug/exit:   motor_dbg <index00>    can_dbg <index00> [wait_ms] [passive]\n");
+            printf("                feedback_start <index00>    feedback_stop\n");
             printf("                quit | exit | q | qq\n");
         }
         return;
@@ -76,6 +86,19 @@ static void console_print_help(bool chinese, bool verbose)
         printf("      所有在线且已使能的电机运动到位置 0；KP 按配置缓慢增加。\n");
         printf("  stand_sine [amplitude] [freq_hz] [duration_ms]\n");
         printf("      stand_up 后让在线且已使能的关节在零位附近小幅慢速正弦运动；跳过夹爪。\n");
+        printf("  " SPEED_CONTROL_CONFIG_USAGE " | " POSITION_CONTROL_CONFIG_USAGE "\n");
+        printf("      指定电机编号、目标和运行时长（ms），从配置文件读取该型号的闭环参数。\n");
+        printf("  " SPEED_CONTROL_USAGE "\n");
+        printf("      单独运行上位机速度 PI，并为该电机保存速度 Kp/Ki。\n");
+        printf("  " POSITION_CONTROL_USAGE "\n");
+        printf("      位置 PD 外环使用该电机已保存的速度 Kp/Ki；省略位置增益时复用已保存的 Kp/Kd。\n");
+        printf("      时长为 0 时只保存增益，可在下电时设置；增益保存在本次终端会话中。\n");
+        printf("      运行时长为 10..600000 ms，要求电机已使能，结束时发送零力矩。\n");
+        printf("      反馈超时、发送失败或 Ctrl+C 中断时，尝试发送失能帧。\n");
+        printf("      位置、速度和力矩按电机型号使用 rad、rad/s、N·m，夹爪使用 mm、mm/s、N。\n");
+        printf("  " POSITION_SINE_USAGE "\n");
+        printf("      单台电机围绕当前实测位置做正弦运动，使用上位机位置环和速度环。\n");
+        printf("      频率为 0..2 Hz（不含 0），幅值与位置单位相同。\n");
         printf("  reg_read <index00|all> <reg_index> [wait_ms]\n");
         printf("      读取寄存器；all 按默认烧录配置逐台发送。\n");
         printf("  reg_write <index00|all> <reg_index> <type> <value> [wait_ms]\n");
@@ -98,6 +121,9 @@ static void console_print_help(bool chinese, bool verbose)
         printf("  can_status [reset]\n");
         printf("      显示各 Bus 的收发、发送失败、回复匹配、超时和估算丢包率；\n");
         printf("      reset 清零软件统计。公开驱动接口不提供硬件 TEC/REC。\n");
+        printf("  feedback_start <index00> | feedback_stop\n");
+        printf("      录制单台电机收到的 MIT 反馈到 feedback/，用于离线辨识。\n");
+        printf("      feedback_stop 停止录制并打印 CSV 文件路径、保存帧数和丢弃帧数。\n");
         printf("  quit | exit | q | qq\n");
         printf("      退出终端；如果电机仍上电，会先自动执行 power_off。\n");
         printf("安全限制：烧录固件名和 version 只能在 firmware_dir 内解析，不接受绝对路径、/ 或 ..。\n");
@@ -136,6 +162,19 @@ static void console_print_help(bool chinese, bool verbose)
     printf("      home_kp over home_soft_start_ms; KP/KD come from the YAML config.\n");
     printf("  stand_sine [amplitude] [freq_hz] [duration_ms]\n");
     printf("      Slowly stream a small zero-centered sine test to enabled joints; grippers are skipped.\n");
+    printf("  " SPEED_CONTROL_CONFIG_USAGE " | " POSITION_CONTROL_CONFIG_USAGE "\n");
+    printf("      Set the motor index, target and duration in ms. Read loop settings for that motor type from the configuration file.\n");
+    printf("  " SPEED_CONTROL_USAGE "\n");
+    printf("      Run the host velocity PI on its own and save its gains for the selected motor.\n");
+    printf("  " POSITION_CONTROL_USAGE "\n");
+    printf("      The position PD outer loop uses the motor's saved velocity gains. Omit position gains to reuse them.\n");
+    printf("      A duration of 0 only saves gains for this console session and works with power off.\n");
+    printf("      Running for 10..600000 ms requires an enabled motor and sends zero torque at the end.\n");
+    printf("      A feedback timeout, send failure or Ctrl+C also triggers an attempt to disable the motor.\n");
+    printf("      Units are rad, rad/s and N·m for joints, or mm, mm/s and N for grippers.\n");
+    printf("  " POSITION_SINE_USAGE "\n");
+    printf("      Use the host position and velocity loops to follow a sine around the measured starting position.\n");
+    printf("      Frequency must be greater than 0 and at most 2 Hz. Amplitude uses the position unit.\n");
     printf("  reg_read <index00|all> <reg_index> [wait_ms]\n");
     printf("      Read registers. all sends to every target in the default flash plan.\n");
     printf("  reg_write <index00|all> <reg_index> <type> <value> [wait_ms]\n");
@@ -160,6 +199,9 @@ static void console_print_help(bool chinese, bool verbose)
     printf("  can_status [reset]\n");
     printf("      Show per-bus TX/RX, TX failures, expected replies and reply timeout rate.\n");
     printf("      These are software statistics; the public driver API exposes no TEC/REC.\n");
+    printf("  feedback_start <index00> | feedback_stop\n");
+    printf("      Record a motor's incoming MIT feedback to feedback/ for offline identification.\n");
+    printf("      feedback_stop closes the CSV and prints the file path and sample counts.\n");
     printf("  quit | exit | q | qq\n");
     printf("      Exit. If motor power is still on, power_off is run automatically first.\n");
     printf("Safety: firmware names and versions are resolved only inside firmware_dir; absolute paths, / and .. are rejected.\n");
@@ -207,6 +249,17 @@ static void console_print_config(const flash_state *state)
     }
     for (i = 0u; i < state->config.type_config_count; i++) {
         const motor_type_config *type_config = &state->config.type_configs[i];
+        const motor_type_control *control = &type_config->control;
+
+        motor_control_gains gains;
+
+        if (motor_type_control_gains(control, &gains)) {
+            printf("  %s type=%s vel_kp=%g vel_ki=%g pos_kp=%g pos_kd=%g max_vel=%g max_torque=%g viscous_friction=%g\n",
+                   console_text(state, "闭环参数", "closed-loop parameters"),
+                   type_config->type, gains.velocity_kp, gains.velocity_ki,
+                   gains.position_kp, gains.position_kd, control->max_velocity, control->max_torque,
+                   control->viscous_friction);
+        }
 
         printf("  %s type=%s%s%s%s%s%s%s p[%g,%g] v[%g,%g] torque[%g,%g] kp[%g,%g] kd[%g,%g]\n",
                console_text(state, "型号", "type"),

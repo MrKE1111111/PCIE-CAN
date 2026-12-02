@@ -13,6 +13,11 @@ enum {
 };
 
 #define DEFAULT_FLASH_PLAN "config/flash_plan_default.yaml"
+#define SPEED_CONTROL_CONFIG_USAGE "speed <index00> <vel> <duration_ms>"
+#define POSITION_CONTROL_CONFIG_USAGE "position <index00> <pos> <duration_ms>"
+#define POSITION_SINE_USAGE "position_sine <index00> <amplitude> <freq_hz> <duration_ms>"
+#define SPEED_CONTROL_USAGE "speed <index00> <vel> <vel_kp> <vel_ki> <max_torque> <duration_ms>"
+#define POSITION_CONTROL_USAGE "position <index00> <pos> [<pos_kp> <pos_kd>] <max_vel> <max_torque> <duration_ms>"
 
 typedef struct
 {
@@ -40,6 +45,7 @@ static const char *const console_command_words[] = {
     "help", "-h", "?", "power_on", "power_off", "motor_probe", "motor_scan", "motor_list",
     "mit_zero_set_all", "mit_zero_set_single", "mit_enable_all", "mit_disable_all",
     "mit_enable_single", "mit_disable_single", "mit_set", "stand_up", "stand_sine",
+    "speed", "position", "position_sine", "feedback_start", "feedback_stop",
     "reg_read", "reg_write", "reg_save", "reg_info",
     "flash_single", "flash_all", "flash_debug",
     "motor_dbg", "can_dbg",
@@ -160,6 +166,9 @@ int main(int argc, char **argv)
     if (state.pci_started) {
         bxi_pci_exit();
         state.pci_started = false;
+    }
+    if (console_feedback_stop(&state, false) != 0) {
+        ret = -1;
     }
     return ret == 0 ? 0 : 1;
 }

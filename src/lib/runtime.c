@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <getopt.h>
 #include <limits.h>
 #include <math.h>
@@ -18,10 +19,12 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "bxi_motor_comm.h"
 #include "bxi_pci_drv.h"
+#include "feedback_csv.h"
 
 #define DEFAULT_FIRMWARE_DIR "firmware"
 #define DEFAULT_FIRMWARE_MAP "config/motor_console.yaml"
@@ -93,6 +96,7 @@ typedef struct
     unsigned int flags;
     uint8_t data[CANFD_MAX_DLEN];
     uint64_t time_us;
+    uint64_t monotonic_us;
 } rx_can_frame;
 
 typedef struct
@@ -123,11 +127,44 @@ typedef struct
 
 typedef struct
 {
+    bool position_set;
+    bool velocity_set;
+    float position_kp;
+    float position_kd;
+    float velocity_kp;
+    float velocity_ki;
+} motor_control_gains;
+
+enum {
+    MOTOR_TYPE_CONTROL_VISCOUS_FRICTION_FIELD = 1u << 4,
+    MOTOR_TYPE_CONTROL_MODEL_FIELDS = (1u << 8) - 1u,
+    MOTOR_TYPE_CONTROL_LEGACY_FIELDS = ((1u << 3) - 1u) | (7u << 8),
+};
+
+typedef struct
+{
+    unsigned int fields;
+    float position_kp;
+    float max_velocity;
+    float max_torque;
+    float inertia;
+    float viscous_friction;
+    float velocity_damping_ratio;
+    float velocity_natural_freq_rad_s;
+    float position_time_constant_s;
+    float legacy_velocity_kp;
+    float legacy_velocity_ki;
+    float legacy_position_kd;
+} motor_type_control;
+
+typedef struct
+{
     char type[MOTOR_TYPE_LEN];
     char firmware[FIRMWARE_NAME_MAX];
     char firmware_v0[FIRMWARE_NAME_MAX];
     char firmware_v1[FIRMWARE_NAME_MAX];
     bxi_motor_limits limits;
+    motor_type_control control;
 } motor_type_config;
 
 typedef struct
@@ -245,6 +282,7 @@ typedef struct
     bxi_motor_limits limits;
     motor_map_config config;
     motor_runtime motors[MOTOR_MAP_MAX];
+    motor_control_gains control_gains[MOTOR_MAP_MAX];
     can_bus_stats can_stats[CANFD_DEVICE_NUM];
     bool config_loaded;
     bool motor_power_on;
@@ -282,6 +320,14 @@ static uint64_t time_us(void)
 
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+}
+
+static uint64_t monotonic_time_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
 static void sleep_ms(unsigned int ms)
@@ -1034,6 +1080,7 @@ static int can_rx_callback(void *arg, canfd_packet *msg)
     frame.len = msg->frame.len;
     frame.flags = msg->frame.flags;
     frame.time_us = time_us();
+    frame.monotonic_us = monotonic_time_us();
     if (frame.len > CANFD_MAX_DLEN) {
         frame.len = CANFD_MAX_DLEN;
     }
@@ -1086,6 +1133,8 @@ static int can_rx_callback(void *arg, canfd_packet *msg)
                     float old_mos = runtime->last_reply.mos_temperature;
                     float old_motor = runtime->last_reply.motor_temperature;
 
+                    feedback_csv_record(i, frame.monotonic_us, reply.velocity, reply.torque,
+                                        reply.position);
                     runtime->online = true;
                     runtime->last_reply_us = frame.time_us;
                     runtime->last_reply = reply;
@@ -2396,6 +2445,7 @@ static int add_motor_type_config(motor_map_config *config,
                                  const char *firmware_v0,
                                  const char *firmware_v1,
                                  const bxi_motor_limits *limits,
+                                 const motor_type_control *control,
                                  const char *map_path,
                                  unsigned int line_no)
 {
@@ -2435,6 +2485,7 @@ static int add_motor_type_config(motor_map_config *config,
     snprintf(config->type_configs[config->type_config_count].firmware_v1,
              FIRMWARE_NAME_MAX, "%s", firmware_v1 != NULL ? firmware_v1 : "");
     config->type_configs[config->type_config_count].limits = *limits;
+    config->type_configs[config->type_config_count].control = *control;
     config->type_config_count++;
     return 0;
 }
@@ -2966,6 +3017,49 @@ static int yaml_finalize_entry(const char *map_path,
     return motor_map_add_entry(config, index, bus, id, type, name, line_no);
 }
 
+static bool motor_type_control_gains(const motor_type_control *control, motor_control_gains *gains)
+{
+    double velocity_kp;
+    double velocity_ki;
+    double position_kd;
+
+    if (control->fields == MOTOR_TYPE_CONTROL_LEGACY_FIELDS) {
+        /* Keep existing custom YAML profiles usable during migration. */
+        velocity_kp = control->legacy_velocity_kp;
+        velocity_ki = control->legacy_velocity_ki;
+        position_kd = control->legacy_position_kd;
+    } else if ((control->fields | MOTOR_TYPE_CONTROL_VISCOUS_FRICTION_FIELD) ==
+               MOTOR_TYPE_CONTROL_MODEL_FIELDS) {
+        /* Older model profiles omit B and retain the zero-initialized value. */
+        const double wn = control->velocity_natural_freq_rad_s;
+
+        if (control->inertia <= 0.0f || control->velocity_damping_ratio <= 0.0f ||
+            wn <= 0.0 || control->position_kp <= 0.0f || control->position_time_constant_s <= 0.0f) {
+            return false;
+        }
+        /* Torque-domain velocity PI: Kp = 2 * J * xi * wn - B, Ki = J * wn^2. */
+        velocity_kp = 2.0 * control->inertia * control->velocity_damping_ratio * wn -
+                      control->viscous_friction;
+        velocity_ki = control->inertia * wn * wn;
+        position_kd = (double)control->position_time_constant_s * control->position_kp - 1.0;
+        if (position_kd < -FLT_EPSILON || velocity_kp < FLT_TRUE_MIN || velocity_ki < FLT_TRUE_MIN) {
+            return false;
+        }
+        position_kd = fmax(0.0, position_kd);
+    } else {
+        return false;
+    }
+    if (velocity_kp > FLT_MAX || velocity_ki > FLT_MAX || position_kd > FLT_MAX) {
+        return false;
+    }
+
+    gains->velocity_kp = (float)velocity_kp;
+    gains->velocity_ki = (float)velocity_ki;
+    gains->position_kp = control->position_kp;
+    gains->position_kd = (float)position_kd;
+    return true;
+}
+
 static int yaml_finalize_type_config(const char *map_path,
                                      motor_map_config *config,
                                      unsigned int line_no,
@@ -2974,8 +3068,11 @@ static int yaml_finalize_type_config(const char *map_path,
                                      const char *firmware,
                                      const char *firmware_v0,
                                      const char *firmware_v1,
-                                     const bxi_motor_limits *limits)
+                                     const bxi_motor_limits *limits,
+                                     const motor_type_control *control)
 {
+    motor_control_gains gains;
+
     if (fields == 0) {
         return 0;
     }
@@ -2984,8 +3081,18 @@ static int yaml_finalize_type_config(const char *map_path,
                 map_path, line_no);
         return -1;
     }
+    if (control->fields != 0u &&
+        (!motor_type_control_gains(control, &gains) ||
+         control->max_velocity <= 0.0f || control->max_velocity > fminf(-limits->v_min, limits->v_max) ||
+         control->max_torque <= 0.0f || control->max_torque > fminf(-limits->t_min, limits->t_max))) {
+        fprintf(stderr, "%s:%u: invalid control parameters for type %s "
+                "(use one complete set, positive model parameters except B >= 0, "
+                "velocity Kp > 0, and position tau * Kp >= 1)\n",
+                map_path, line_no, type);
+        return -1;
+    }
     return add_motor_type_config(config, type, firmware, firmware_v0, firmware_v1,
-                                 limits, map_path, line_no);
+                                 limits, control, map_path, line_no);
 }
 
 static int yaml_finalize_state_pattern(const char *map_path,
@@ -3034,6 +3141,40 @@ typedef enum
     YAML_SECTION_MOTORS,
 } yaml_section;
 
+static int parse_motor_type_control(motor_type_control *control, const char *key, const char *value)
+{
+    /* In mask order: shared fields, model inputs, legacy gains. */
+    const struct {
+        const char *name;
+        float *target;
+    } fields[] = {
+        {"control_pos_kp", &control->position_kp},
+        {"control_max_vel", &control->max_velocity},
+        {"control_max_torque", &control->max_torque},
+        {"control_inertia", &control->inertia},
+        {"control_viscous_friction", &control->viscous_friction},
+        {"control_vel_damping_ratio", &control->velocity_damping_ratio},
+        {"control_vel_natural_freq_rad_s", &control->velocity_natural_freq_rad_s},
+        {"control_pos_time_constant_s", &control->position_time_constant_s},
+        {"control_vel_kp", &control->legacy_velocity_kp},
+        {"control_vel_ki", &control->legacy_velocity_ki},
+        {"control_pos_kd", &control->legacy_position_kd},
+    };
+    size_t i;
+
+    for (i = 0u; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (strcmp(key, fields[i].name) == 0) {
+            if (parse_float_arg(value, fields[i].target) != 0 ||
+                !isfinite(*fields[i].target) || *fields[i].target < 0.0f) {
+                return -1;
+            }
+            control->fields |= 1u << i;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
 {
     FILE *fp;
@@ -3052,6 +3193,7 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
     char type_firmware_v0[FIRMWARE_NAME_MAX] = "";
     char type_firmware_v1[FIRMWARE_NAME_MAX] = "";
     bxi_motor_limits type_limits = config->mit_limits;
+    motor_type_control type_control = {0};
     int type_fields = 0;
     unsigned int state_pattern_line = 0u;
     char state_pattern_label[MOTOR_STATE_LEN] = "";
@@ -3096,7 +3238,7 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
                 yaml_finalize_type_config(map_path, config, type_entry_line, type_fields,
                                           type_entry, type_firmware,
                                           type_firmware_v0, type_firmware_v1,
-                                          &type_limits) != 0) {
+                                          &type_limits, &type_control) != 0) {
                 fclose(fp);
                 return -1;
             }
@@ -3129,6 +3271,7 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
                 type_firmware_v0[0] = '\0';
                 type_firmware_v1[0] = '\0';
                 type_limits = config->mit_limits;
+                memset(&type_control, 0, sizeof(type_control));
                 type_fields = 0;
             } else if (section == YAML_SECTION_STATE_PATTERNS) {
                 state_pattern_line = line_no;
@@ -3226,6 +3369,18 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
                 fclose(fp);
                 return -1;
             }
+        } else if (strncmp(key, "control_", 8u) == 0) {
+            if (section != YAML_SECTION_MOTOR_TYPES ||
+                parse_motor_type_control(&type_control, key, value) != 0) {
+                fprintf(stderr, "%s:%u: invalid motor type control parameter: %s\n",
+                        map_path, line_no, key);
+                fclose(fp);
+                return -1;
+            }
+            if (type_entry_line == 0u) {
+                type_entry_line = line_no;
+            }
+            type_fields |= 0x04;
         } else if (strcmp(key, "home_soft_start_ms") == 0) {
             if (parse_uint_arg(value, &config->home_soft_start_ms) != 0) {
                 fprintf(stderr, "%s:%u: invalid home_soft_start_ms\n", map_path, line_no);
@@ -3311,7 +3466,7 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
                 yaml_finalize_type_config(map_path, config, type_entry_line, type_fields,
                                           type_entry, type_firmware,
                                           type_firmware_v0, type_firmware_v1,
-                                          &type_limits) != 0) {
+                                          &type_limits, &type_control) != 0) {
                 fclose(fp);
                 return -1;
             }
@@ -3336,13 +3491,14 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
             type_firmware_v0[0] = '\0';
             type_firmware_v1[0] = '\0';
             type_limits = config->mit_limits;
+            memset(&type_control, 0, sizeof(type_control));
             type_fields = 0;
         } else if (strcmp(key, "state_patterns") == 0) {
             if (section == YAML_SECTION_MOTOR_TYPES &&
                 yaml_finalize_type_config(map_path, config, type_entry_line, type_fields,
                                           type_entry, type_firmware,
                                           type_firmware_v0, type_firmware_v1,
-                                          &type_limits) != 0) {
+                                          &type_limits, &type_control) != 0) {
                 fclose(fp);
                 return -1;
             }
@@ -3361,7 +3517,7 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
                 yaml_finalize_type_config(map_path, config, type_entry_line, type_fields,
                                           type_entry, type_firmware,
                                           type_firmware_v0, type_firmware_v1,
-                                          &type_limits) != 0) {
+                                          &type_limits, &type_control) != 0) {
                 fclose(fp);
                 return -1;
             }
@@ -3380,7 +3536,7 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
                 yaml_finalize_type_config(map_path, config, type_entry_line, type_fields,
                                           type_entry, type_firmware,
                                           type_firmware_v0, type_firmware_v1,
-                                          &type_limits) != 0) {
+                                          &type_limits, &type_control) != 0) {
                 fclose(fp);
                 return -1;
             }
@@ -3521,7 +3677,7 @@ static int parse_yaml_motor_map(const char *map_path, motor_map_config *config)
         yaml_finalize_type_config(map_path, config, type_entry_line, type_fields,
                                   type_entry, type_firmware,
                                   type_firmware_v0, type_firmware_v1,
-                                  &type_limits) != 0) {
+                                  &type_limits, &type_control) != 0) {
         fclose(fp);
         return -1;
     }

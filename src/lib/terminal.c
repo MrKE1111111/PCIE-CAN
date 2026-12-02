@@ -45,6 +45,54 @@ static int console_reload_config(flash_state *state, const char *path)
     return 0;
 }
 
+static int console_feedback_start(flash_state *state, int argc, char **argv)
+{
+    const motor_map_entry *motor;
+    const char *path;
+    unsigned int index;
+    size_t slot;
+
+    if (argc != 2 || console_parse_index_arg(argv[1], &index) != 0) {
+        printf("%s: feedback_start <index00>\n", console_text(state, "用法", "usage"));
+        return -1;
+    }
+    motor = console_motor_by_index(state, index, &slot);
+    if (motor == NULL) {
+        printf("%s: %02u\n", console_text(state, "未知的电机序号", "unknown motor index"), index);
+        return -1;
+    }
+    if (feedback_csv_start(FEEDBACK_CSV_DIRECTORY, index, slot, &path) != 0) {
+        if (errno == EALREADY) {
+            printf("%s\n", console_text(state, "已有录制，请先执行 feedback_stop",
+                                        "recording already active; run feedback_stop first"));
+        } else {
+            fprintf(stderr, "feedback_start: %s: %s\n", FEEDBACK_CSV_DIRECTORY, strerror(errno));
+        }
+        return -1;
+    }
+    printf("feedback_start: index=%02u bus=%u id=%u file=%s\n",
+           index, motor->bus, motor->id, path);
+    return 0;
+}
+
+static int console_feedback_stop(const flash_state *state, bool report_idle)
+{
+    feedback_csv_result result = {0};
+    int status = feedback_csv_stop(&result);
+
+    if (status < 0) {
+        fprintf(stderr, "feedback_stop: %s: %s\n", result.path, strerror(errno));
+        return -1;
+    }
+    if (status > 0) {
+        printf("feedback_stop: saved=%s samples=%zu dropped=%zu\n",
+               result.path, result.written, result.dropped);
+    } else if (report_idle) {
+        printf("%s\n", console_text(state, "当前没有录制", "no recording active"));
+    }
+    return 0;
+}
+
 static int console_run_command(flash_state *state, int argc, char **argv)
 {
     const char *cmd;
@@ -139,6 +187,18 @@ static int console_run_command(flash_state *state, int argc, char **argv)
         return console_send_special(state, -1, BXI_MOTOR_CMD_DISABLE, cmd);
     } else if (strcmp(cmd, "mit_set") == 0 || strcmp(cmd, "motor_set") == 0) {
         return console_motor_set(state, argc, argv);
+    } else if (strcmp(cmd, "speed") == 0 || strcmp(cmd, "position") == 0) {
+        return console_closed_loop(state, argc, argv, strcmp(cmd, "position") == 0);
+    } else if (strcmp(cmd, "position_sine") == 0) {
+        return console_position_sine(state, argc, argv);
+    } else if (strcmp(cmd, "feedback_start") == 0) {
+        return console_feedback_start(state, argc, argv);
+    } else if (strcmp(cmd, "feedback_stop") == 0) {
+        if (argc != 1) {
+            printf("%s: feedback_stop\n", console_text(state, "用法", "usage"));
+            return -1;
+        }
+        return console_feedback_stop(state, true);
     } else if (strcmp(cmd, "stand_sine") == 0) {
         return console_stand_sine(state, argc, argv);
     } else if (strcmp(cmd, "stand_up") == 0 || strcmp(cmd, "mit_move_zero") == 0) {

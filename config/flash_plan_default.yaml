@@ -80,7 +80,7 @@ targets:
   - index: 9
     bus: 2
     id: 1
-    version: 85
+    version: 50L
     name: 右腿髋部pitch、y轴
   - index: 10
     bus: 2
@@ -112,7 +112,7 @@ targets:
   - index: 15
     bus: 3
     id: 1
-    version: 70
+    version: 50
     name: 左手肩部pitch、y轴
   - index: 16
     bus: 3
