@@ -1,10 +1,35 @@
-cmake_minimum_required(VERSION 2.8)
-project(bxi_pci_drv_motor_console)
+cmake_minimum_required(VERSION 3.16)
+project(bxi_pci_drv_motor_console LANGUAGES C CXX)
 
 add_compile_options(-Wall -fdiagnostics-color=auto -fPIC -Wno-unused-function)
 add_definitions(-D_GNU_SOURCE)
 
 include_directories(./src ./src/lib ./lib)
+
+set(PINOCCHIO_PREFIX "" CACHE PATH "Pinocchio CMake prefix")
+if(NOT PINOCCHIO_PREFIX AND DEFINED ENV{PINOCCHIO_PREFIX})
+  set(PINOCCHIO_PREFIX "$ENV{PINOCCHIO_PREFIX}")
+endif()
+if(NOT PINOCCHIO_PREFIX)
+  set(_local_pinocchio_prefix
+      "/home/bxi/bxi_ws/elf3_dynamics/.venv/lib/python3.10/site-packages/cmeel.prefix")
+  if(EXISTS "${_local_pinocchio_prefix}/lib/cmake/pinocchio/pinocchioConfig.cmake")
+    set(PINOCCHIO_PREFIX "${_local_pinocchio_prefix}")
+  endif()
+endif()
+if(PINOCCHIO_PREFIX)
+  list(PREPEND CMAKE_PREFIX_PATH "${PINOCCHIO_PREFIX}")
+endif()
+find_package(pinocchio 4.1.0 EXACT REQUIRED CONFIG)
+
+set(ELF3_ARM_URDF "${CMAKE_CURRENT_SOURCE_DIR}/models/elf3_arm_l.urdf")
+
+add_library(arm_dynamics STATIC
+  ./src/lib/arm_dynamics.cpp
+)
+target_compile_features(arm_dynamics PUBLIC cxx_std_17)
+target_include_directories(arm_dynamics PUBLIC ./src/lib)
+target_link_libraries(arm_dynamics PUBLIC pinocchio::pinocchio)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   set(BXI_PCI_CTL_LIB_DEFAULT "${CMAKE_SOURCE_DIR}/lib/libbxi_pci_drv_arm.a")
@@ -13,6 +38,7 @@ else()
 endif()
 set(BXI_PCI_CTL_LIB "${BXI_PCI_CTL_LIB_DEFAULT}" CACHE FILEPATH "PCI/CAN driver archive")
 message(STATUS "PCI/CAN driver: ${BXI_PCI_CTL_LIB}")
+message(STATUS "Pinocchio prefix: ${PINOCCHIO_PREFIX}")
 
 add_executable(motor_console
   ./src/main.c
@@ -27,7 +53,10 @@ add_executable(motor_console
 )
 target_compile_definitions(motor_console PRIVATE
   FEEDBACK_CSV_DIRECTORY="${CMAKE_CURRENT_SOURCE_DIR}/feedback"
+  ELF3_ARM_URDF="${ELF3_ARM_URDF}"
 )
+set_target_properties(motor_console PROPERTIES LINKER_LANGUAGE CXX)
+
 add_executable(mechanical_identify
   ./src/mechanical_identify.c
   ./src/lib/feedback_csv_reader.c
@@ -44,6 +73,7 @@ target_link_libraries(mechanical_identify_rls PRIVATE m)
 
 target_link_libraries(motor_console
   PRIVATE
+  arm_dynamics
   pthread
   m
   "${BXI_PCI_CTL_LIB}"
@@ -72,7 +102,6 @@ if(BUILD_TESTING)
   target_link_libraries(test_joint_cycle PRIVATE m)
   add_test(NAME joint_cycle COMMAND test_joint_cycle)
 
-  # Stubs replace PCI/CAN completely: this target never links the driver.
   add_executable(test_joint_fourier tests/test_joint_fourier.c src/lib/joint_fourier.c src/lib/joint_fourier_csv.c)
   target_link_libraries(test_joint_fourier PRIVATE m)
   add_test(NAME joint_fourier COMMAND test_joint_fourier)
@@ -80,10 +109,19 @@ if(BUILD_TESTING)
   add_executable(test_joint_group tests/test_joint_group.c src/lib/joint_trajectory.c src/lib/joint_cycle.c
     src/lib/joint_fourier.c src/lib/joint_fourier_csv.c
     src/lib/bxi_motor_comm.c src/lib/feedback_csv.c src/lib/joint_feedback_csv.c src/lib/console_rt.c)
-  target_link_libraries(test_joint_group PRIVATE pthread m)
+  target_compile_definitions(test_joint_group PRIVATE ELF3_ARM_URDF="${ELF3_ARM_URDF}")
+  target_link_libraries(test_joint_group PRIVATE arm_dynamics pthread m)
+  set_target_properties(test_joint_group PROPERTIES LINKER_LANGUAGE CXX)
   add_test(NAME joint_group COMMAND test_joint_group)
   set_tests_properties(joint_group PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
   add_executable(test_console_rt tests/test_console_rt.c src/lib/console_rt.c)
   target_link_libraries(test_console_rt PRIVATE pthread)
   add_test(NAME console_rt COMMAND test_console_rt)
+
+  add_executable(test_arm_dynamics tests/test_arm_dynamics.cpp)
+  target_compile_features(test_arm_dynamics PRIVATE cxx_std_17)
+  target_compile_definitions(test_arm_dynamics PRIVATE ELF3_ARM_URDF="${ELF3_ARM_URDF}")
+  target_link_libraries(test_arm_dynamics PRIVATE arm_dynamics)
+  add_test(NAME arm_dynamics COMMAND test_arm_dynamics)
 endif()

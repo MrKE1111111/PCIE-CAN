@@ -330,3 +330,27 @@ python3 tools/feedback_acceleration.py feedback/你的文件.csv --source positi
 
 原单电机 EKF/RLS 的 CSV 读取器支持插入加速度列后的文件，继续使用原有输入量。
 整组 CSV 的电机选择、时间对齐及整臂动力学辨识应由后续整臂分析程序完成。
+
+## Pinocchio 重力前馈（ELF3 左臂）
+
+工程已接入 Pinocchio 的理论 URDF 模型，用于计算 ELF3 左臂七个关节的重力力矩。
+该功能默认关闭，不设置环境变量时，现有位置环和速度环行为不变。
+
+在 113 号机上启用重力前馈：
+
+```bash
+export BXI_PINOCCHIO_GRAVITY=1
+```
+
+默认加载工程内的 `models/elf3_arm_l.urdf`。也可以显式指定 URDF：
+
+```bash
+export BXI_PINOCCHIO_URDF=/absolute/path/to/elf3_arm_l.urdf
+```
+
+当前仅接受七关节组 `left_arm`，关节顺序由工程中的左臂关节映射固定。每个控制周期使用
+七个实际关节位置调用 Pinocchio 的 `computeGeneralizedGravity`，把计算得到的重力力矩叠加到
+原有位置/速度环力矩，并在电机力矩限制内饱和。当前未接入末端力控制、雅可比力矩和摩擦补偿。
+
+启用前应确认 URDF 的基座方向、关节顺序、零位定义与实机一致。建议先在下电或安全限幅条件下
+验证，并通过反馈 CSV 检查 `torque_cmd_nm` 与姿态变化。

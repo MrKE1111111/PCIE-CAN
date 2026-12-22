@@ -7,6 +7,17 @@
 #include "joint_fourier_csv.h"
 #include "joint_feedback_csv.h"
 #include <stdarg.h>
+#include "arm_dynamics.h"
+
+#ifndef ELF3_ARM_URDF
+#define ELF3_ARM_URDF "models/elf3_arm_l.urdf"
+#endif
+
+static const char *const elf3_left_arm_pinocchio_joints[7] = {
+    "l_shoulder_y_joint", "l_shoulder_x_joint", "l_shoulder_z_joint",
+    "l_elbow_y_joint", "l_wrist_x_joint", "l_wrist_y_joint",
+    "l_wrist_z_joint",
+};
 
 typedef struct
 {
@@ -125,6 +136,8 @@ typedef struct joint_group_control
     joint_trajectory trajectory;
     joint_cycle cycle;
     joint_cycle_sample_info cycle_info;
+    arm_dynamics_t *dynamics;
+    bool pinocchio_gravity;
 } joint_group_control;
 
 static void console_joint_reason(joint_group_control *group, const char *format, ...)
@@ -166,6 +179,7 @@ static bool console_joint_active(const flash_state *state)
 static void console_joint_free(joint_group_control *group)
 {
     if (group != NULL) {
+        arm_dynamics_destroy(group->dynamics);
         free(group->members);
         free(group->status);
         free(group->telemetry);
@@ -326,6 +340,30 @@ static joint_group_control *console_joint_load_group(flash_state *state,
     group->candidate_target = group->candidate_start + group->count;
     for (size_t i = 0u; i < group->count; i++) {
         group->limits[i] = group->members[i].motion_limit;
+    }
+    {
+        const char *enable = getenv("BXI_PINOCCHIO_GRAVITY");
+        if (enable != NULL &&
+            (strcmp(enable, "1") == 0 || strcmp(enable, "true") == 0 ||
+             strcmp(enable, "on") == 0)) {
+            const char *urdf_path = getenv("BXI_PINOCCHIO_URDF");
+            char dynamics_error[256] = {0};
+            if (strcmp(name, "left_arm") != 0 || group->count != 7u) {
+                fprintf(stderr,
+                        "joint_move: Pinocchio gravity currently supports only 7-joint left_arm\n");
+                goto fail;
+            }
+            if (urdf_path == NULL || urdf_path[0] == '\0') urdf_path = ELF3_ARM_URDF;
+            if (arm_dynamics_create(&group->dynamics, urdf_path,
+                                    elf3_left_arm_pinocchio_joints,
+                                    dynamics_error, sizeof(dynamics_error)) != 0) {
+                fprintf(stderr, "joint_move: Pinocchio model: %s\n", dynamics_error);
+                goto fail;
+            }
+            group->pinocchio_gravity = true;
+            fprintf(stderr, "joint_move: Pinocchio ELF3 gravity feedforward enabled, URDF=%s\n",
+                    urdf_path);
+        }
     }
     fclose(input);
     return group;
@@ -692,6 +730,7 @@ static void *console_joint_worker(void *argument)
             }
             acquired = true;
             double elapsed_s = (now - trajectory_us) / 1000000.0;
+            double gravity_torque[7] = {0.0};
             int sample_result;
             if (group->fourier_active) {
                 joint_fourier_sample_info info;
@@ -721,6 +760,17 @@ static void *console_joint_worker(void *argument)
                 failed = true;
                 break;
             }
+            if (group->pinocchio_gravity) {
+                double q[7];
+                char dynamics_error[256] = {0};
+                for (size_t i = 0u; i < 7u; i++) q[i] = group->members[i].reply.position;
+                if (arm_dynamics_compute_gravity(group->dynamics, q, gravity_torque,
+                                                 dynamics_error, sizeof(dynamics_error)) != 0) {
+                    console_joint_reason(group, "Pinocchio gravity: %s", dynamics_error);
+                    failed = true;
+                    break;
+                }
+            }
             if (!group->cycling && !group->fourier_active && elapsed_s >= group->trajectory.duration_s) {
                 pthread_mutex_lock(&group->lock);
                 group->phase = JOINT_GROUP_HOLDING;
@@ -748,6 +798,12 @@ static void *console_joint_worker(void *argument)
                 joint->torque = console_control_torque(&joint->control, &joint->reply,
                     group->position[i], group->velocity[i], dt,
                     &joint->integral, &joint->target_velocity);
+                if (group->pinocchio_gravity) {
+                    const double wire_limit = fmin(-joint->wire_limits.t_min,
+                                                   joint->wire_limits.t_max);
+                    const double total = (double)joint->torque + gravity_torque[i];
+                    joint->torque = (float)fmin(fmax(total, -wire_limit), wire_limit);
+                }
                 group->telemetry[i].control_updated = true;
                 group->telemetry[i].control_dt_us = (uint64_t)llround(dt * 1000000.0);
                 joint->integrated_us = joint->feedback_us;
