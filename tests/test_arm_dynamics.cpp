@@ -4,8 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifndef ELF3_ARM_URDF
-#define ELF3_ARM_URDF "models/elf3_arm_l.urdf"
+#ifndef ELF3_URDF
+#define ELF3_URDF "models/elf3.urdf"
 #endif
 
 static void require(bool condition, const char *message)
@@ -18,23 +18,40 @@ static void require(bool condition, const char *message)
 
 int main(int argc, char **argv)
 {
-    const char *urdf = argc > 1 ? argv[1] : ELF3_ARM_URDF;
-    const char *const joints[7] = {
+    const char *urdf = argc > 1 ? argv[1] : ELF3_URDF;
+    const char *const model_joints[29] = {
+        "waist_y_joint", "waist_x_joint", "waist_z_joint",
+        "l_hip_y_joint", "l_hip_x_joint", "l_hip_z_joint",
+        "l_knee_y_joint", "l_ankle_y_joint", "l_ankle_x_joint",
+        "r_hip_y_joint", "r_hip_x_joint", "r_hip_z_joint",
+        "r_knee_y_joint", "r_ankle_y_joint", "r_ankle_x_joint",
+        "l_shoulder_y_joint", "l_shoulder_x_joint", "l_shoulder_z_joint",
+        "l_elbow_y_joint", "l_wrist_x_joint", "l_wrist_y_joint",
+        "l_wrist_z_joint",
+        "r_shoulder_y_joint", "r_shoulder_x_joint", "r_shoulder_z_joint",
+        "r_elbow_y_joint", "r_wrist_x_joint", "r_wrist_y_joint",
+        "r_wrist_z_joint",
+    };
+    const char *const controlled_joints[ARM_DYNAMICS_CONTROLLED_JOINTS] = {
         "l_shoulder_y_joint", "l_shoulder_x_joint", "l_shoulder_z_joint",
         "l_elbow_y_joint", "l_wrist_x_joint", "l_wrist_y_joint",
         "l_wrist_z_joint",
     };
     arm_dynamics_t *dynamics = nullptr;
     char error[256] = {0};
-    const double q[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    double tau[7] = {0.0};
+    const double q[29] = {0.0};
+    double tau[ARM_DYNAMICS_CONTROLLED_JOINTS] = {0.0};
 
-    require(arm_dynamics_create(&dynamics, urdf, joints, error, sizeof(error)) == 0,
+    require(arm_dynamics_create(&dynamics, urdf, model_joints, 29u,
+                                controlled_joints, error, sizeof(error)) == 0,
             error[0] != '\0' ? error : "model creation failed");
-    require(arm_dynamics_compute_gravity(dynamics, q, tau, error, sizeof(error)) == 0,
+    require(arm_dynamics_position_count(dynamics) == 29u,
+            "full-model position count is not 29");
+    require(arm_dynamics_compute_gravity(dynamics, q, 29u, tau, error,
+                                         sizeof(error)) == 0,
             error[0] != '\0' ? error : "gravity computation failed");
     for (double value : tau) require(std::isfinite(value), "non-finite gravity torque");
-    std::printf("arm_dynamics: ELF3 left arm gravity at q=0");
+    std::printf("arm_dynamics: ELF3 full-model left-arm gravity at q=0");
     for (double value : tau) std::printf(" %.9g", value);
     std::printf("\n");
     arm_dynamics_destroy(dynamics);

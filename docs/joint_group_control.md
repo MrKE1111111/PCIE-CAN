@@ -333,7 +333,7 @@ python3 tools/feedback_acceleration.py feedback/你的文件.csv --source positi
 
 ## Pinocchio 重力前馈（ELF3 左臂）
 
-工程已接入 Pinocchio 的理论 URDF 模型，用于计算 ELF3 左臂七个关节的重力力矩。
+工程已接入 Pinocchio 的 ELF3 整机理论 URDF 模型，用于计算整机姿态下左臂七个关节的重力力矩。
 该功能默认关闭，不设置环境变量时，现有位置环和速度环行为不变。
 
 在 113 号机上启用重力前馈：
@@ -342,15 +342,16 @@ python3 tools/feedback_acceleration.py feedback/你的文件.csv --source positi
 export BXI_PINOCCHIO_GRAVITY=1
 ```
 
-默认加载工程内的 `models/elf3_arm_l.urdf`。也可以显式指定 URDF：
+默认加载工程内的 `models/elf3.urdf` 整机模型。也可以显式指定同样包含整机关节的 URDF：
 
 ```bash
-export BXI_PINOCCHIO_URDF=/absolute/path/to/elf3_arm_l.urdf
+export BXI_PINOCCHIO_URDF=/absolute/path/to/elf3.urdf
 ```
 
-当前仅接受七关节组 `left_arm`，关节顺序由工程中的左臂关节映射固定。每个控制周期使用
-七个实际关节位置调用 Pinocchio 的 `computeGeneralizedGravity`，把计算得到的重力力矩叠加到
-原有位置/速度环力矩，并在电机力矩限制内饱和。当前未接入末端力控制、雅可比力矩和摩擦补偿。
+当前仅接受七关节组 `left_arm`，关节顺序由工程中的左臂关节映射固定。每个控制周期读取整机 29 个
+关节的最新反馈，调用 Pinocchio 的 `computeGeneralizedGravity`，再提取左臂七个关节的重力力矩，
+叠加到原有位置/速度环力矩，并在电机力矩限制内饱和。若整机反馈不完整，重力前馈会安全退出。
+当前未接入末端力控制、雅可比力矩和摩擦补偿。
 
 启用前应确认 URDF 的基座方向、关节顺序、零位定义与实机一致。建议先在下电或安全限幅条件下
 验证，并通过反馈 CSV 检查 `torque_cmd_nm` 与姿态变化。

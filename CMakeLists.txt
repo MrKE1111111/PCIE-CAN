@@ -22,7 +22,7 @@ if(PINOCCHIO_PREFIX)
 endif()
 find_package(pinocchio 4.1.0 EXACT REQUIRED CONFIG)
 
-set(ELF3_ARM_URDF "${CMAKE_CURRENT_SOURCE_DIR}/models/elf3_arm_l.urdf")
+set(ELF3_URDF "${CMAKE_CURRENT_SOURCE_DIR}/models/elf3.urdf")
 
 add_library(arm_dynamics STATIC
   ./src/lib/arm_dynamics.cpp
@@ -53,7 +53,7 @@ add_executable(motor_console
 )
 target_compile_definitions(motor_console PRIVATE
   FEEDBACK_CSV_DIRECTORY="${CMAKE_CURRENT_SOURCE_DIR}/feedback"
-  ELF3_ARM_URDF="${ELF3_ARM_URDF}"
+  ELF3_URDF="${ELF3_URDF}"
 )
 set_target_properties(motor_console PROPERTIES LINKER_LANGUAGE CXX)
 
@@ -109,7 +109,7 @@ if(BUILD_TESTING)
   add_executable(test_joint_group tests/test_joint_group.c src/lib/joint_trajectory.c src/lib/joint_cycle.c
     src/lib/joint_fourier.c src/lib/joint_fourier_csv.c
     src/lib/bxi_motor_comm.c src/lib/feedback_csv.c src/lib/joint_feedback_csv.c src/lib/console_rt.c)
-  target_compile_definitions(test_joint_group PRIVATE ELF3_ARM_URDF="${ELF3_ARM_URDF}")
+  target_compile_definitions(test_joint_group PRIVATE ELF3_URDF="${ELF3_URDF}")
   target_link_libraries(test_joint_group PRIVATE arm_dynamics pthread m)
   set_target_properties(test_joint_group PROPERTIES LINKER_LANGUAGE CXX)
   add_test(NAME joint_group COMMAND test_joint_group)
@@ -121,7 +121,7 @@ if(BUILD_TESTING)
 
   add_executable(test_arm_dynamics tests/test_arm_dynamics.cpp)
   target_compile_features(test_arm_dynamics PRIVATE cxx_std_17)
-  target_compile_definitions(test_arm_dynamics PRIVATE ELF3_ARM_URDF="${ELF3_ARM_URDF}")
+  target_compile_definitions(test_arm_dynamics PRIVATE ELF3_URDF="${ELF3_URDF}")
   target_link_libraries(test_arm_dynamics PRIVATE arm_dynamics)
   add_test(NAME arm_dynamics COMMAND test_arm_dynamics)
 endif()

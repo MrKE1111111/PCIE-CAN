@@ -9,9 +9,25 @@
 #include <stdarg.h>
 #include "arm_dynamics.h"
 
-#ifndef ELF3_ARM_URDF
-#define ELF3_ARM_URDF "models/elf3_arm_l.urdf"
+#ifndef ELF3_URDF
+#define ELF3_URDF "models/elf3.urdf"
 #endif
+
+#define ELF3_MODEL_JOINT_COUNT 29u
+
+static const char *const elf3_model_pinocchio_joints[ELF3_MODEL_JOINT_COUNT] = {
+    "waist_y_joint", "waist_x_joint", "waist_z_joint",
+    "l_hip_y_joint", "l_hip_x_joint", "l_hip_z_joint",
+    "l_knee_y_joint", "l_ankle_y_joint", "l_ankle_x_joint",
+    "r_hip_y_joint", "r_hip_x_joint", "r_hip_z_joint",
+    "r_knee_y_joint", "r_ankle_y_joint", "r_ankle_x_joint",
+    "l_shoulder_y_joint", "l_shoulder_x_joint", "l_shoulder_z_joint",
+    "l_elbow_y_joint", "l_wrist_x_joint", "l_wrist_y_joint",
+    "l_wrist_z_joint",
+    "r_shoulder_y_joint", "r_shoulder_x_joint", "r_shoulder_z_joint",
+    "r_elbow_y_joint", "r_wrist_x_joint", "r_wrist_y_joint",
+    "r_wrist_z_joint",
+};
 
 static const char *const elf3_left_arm_pinocchio_joints[7] = {
     "l_shoulder_y_joint", "l_shoulder_x_joint", "l_shoulder_z_joint",
@@ -138,6 +154,7 @@ typedef struct joint_group_control
     joint_cycle_sample_info cycle_info;
     arm_dynamics_t *dynamics;
     bool pinocchio_gravity;
+    size_t model_q_count;
 } joint_group_control;
 
 static void console_joint_reason(joint_group_control *group, const char *format, ...)
@@ -353,15 +370,23 @@ static joint_group_control *console_joint_load_group(flash_state *state,
                         "joint_move: Pinocchio gravity currently supports only 7-joint left_arm\n");
                 goto fail;
             }
-            if (urdf_path == NULL || urdf_path[0] == '\0') urdf_path = ELF3_ARM_URDF;
+            if (urdf_path == NULL || urdf_path[0] == '\0') urdf_path = ELF3_URDF;
             if (arm_dynamics_create(&group->dynamics, urdf_path,
+                                    elf3_model_pinocchio_joints,
+                                    ELF3_MODEL_JOINT_COUNT,
                                     elf3_left_arm_pinocchio_joints,
                                     dynamics_error, sizeof(dynamics_error)) != 0) {
                 fprintf(stderr, "joint_move: Pinocchio model: %s\n", dynamics_error);
                 goto fail;
             }
+            group->model_q_count = arm_dynamics_position_count(group->dynamics);
+            if (group->model_q_count != ELF3_MODEL_JOINT_COUNT) {
+                fprintf(stderr, "joint_move: Pinocchio model has %zu positions, expected %u\n",
+                        group->model_q_count, ELF3_MODEL_JOINT_COUNT);
+                goto fail;
+            }
             group->pinocchio_gravity = true;
-            fprintf(stderr, "joint_move: Pinocchio ELF3 gravity feedforward enabled, URDF=%s\n",
+            fprintf(stderr, "joint_move: Pinocchio ELF3 full-model gravity feedforward enabled, URDF=%s\n",
                     urdf_path);
         }
     }
@@ -730,7 +755,8 @@ static void *console_joint_worker(void *argument)
             }
             acquired = true;
             double elapsed_s = (now - trajectory_us) / 1000000.0;
-            double gravity_torque[7] = {0.0};
+            double gravity_torque[ARM_DYNAMICS_CONTROLLED_JOINTS] = {0.0};
+            double model_q[ELF3_MODEL_JOINT_COUNT] = {0.0};
             int sample_result;
             if (group->fourier_active) {
                 joint_fourier_sample_info info;
@@ -761,10 +787,29 @@ static void *console_joint_worker(void *argument)
                 break;
             }
             if (group->pinocchio_gravity) {
-                double q[7];
                 char dynamics_error[256] = {0};
-                for (size_t i = 0u; i < 7u; i++) q[i] = group->members[i].reply.position;
-                if (arm_dynamics_compute_gravity(group->dynamics, q, gravity_torque,
+                for (size_t i = 0u; i < group->model_q_count; ++i) {
+                    size_t slot = 0u;
+                    const motor_map_entry *motor =
+                        console_motor_by_index(group->state, (unsigned int)i, &slot);
+                    if (motor == NULL || group->state->motors[slot].last_reply_us == 0u ||
+                        !isfinite(group->state->motors[slot].last_reply.position)) {
+                        console_joint_reason(group,
+                                             "Pinocchio gravity: missing full-model feedback index=%zu",
+                                             i);
+                        failed = true;
+                        break;
+                    }
+                    model_q[i] = group->state->motors[slot].last_reply.position;
+                }
+                if (failed) break;
+                /* The left-arm group reply is the freshest sample for the seven
+                 * controlled joints. The model order is indices 15 through 21. */
+                for (size_t i = 0u; i < group->count; ++i) {
+                    model_q[15u + i] = group->members[i].reply.position;
+                }
+                if (arm_dynamics_compute_gravity(group->dynamics, model_q,
+                                                 group->model_q_count, gravity_torque,
                                                  dynamics_error, sizeof(dynamics_error)) != 0) {
                     console_joint_reason(group, "Pinocchio gravity: %s", dynamics_error);
                     failed = true;
