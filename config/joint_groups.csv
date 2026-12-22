@@ -1,0 +1,19 @@
+# One row per joint, in command/trajectory order. Group size is the row count.
+# Bounds use the motor feedback/output-shaft coordinate system, in radians.
+# Default bounds follow ELF3 URDF and REQUIRE matching encoder zero/direction.
+# Adjust bounds to the installed zero if necessary. No collision checking.
+group,index,position_min_rad,position_max_rad,velocity_max_rad_s,acceleration_max_rad_s2,tracking_error_max_rad
+left_arm,15,-2.8798,2.8798,3.141592653589793,1.5,1
+left_arm,16,-0.34907,3.0543,3.141592653589793,1.5,1
+left_arm,17,-2.8798,2.8798,3.141592653589793,1.5,1
+left_arm,18,-0.95993,1.6581,3.141592653589793,1.5,1
+left_arm,19,-2.8798,2.8798,3.141592653589793,1.5,1
+left_arm,20,-1.309,1.309,3.141592653589793,1.5,1
+left_arm,21,-0.7854,0.7854,3.141592653589793,1.5,1
+right_arm,22,-2.8798,2.8798,0.5,1.0,1
+right_arm,23,-3.0543,0.34907,0.5,1.0,1
+right_arm,24,-2.8798,2.8798,0.5,1.0,1
+right_arm,25,-0.95993,1.6581,0.5,1.0,1
+right_arm,26,-2.8798,2.8798,0.5,1.0,1
+right_arm,27,-1.309,1.309,0.5,1.0,1
+right_arm,28,-0.7854,0.7854,0.5,1.0,1

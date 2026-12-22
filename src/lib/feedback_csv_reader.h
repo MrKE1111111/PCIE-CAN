@@ -22,6 +22,7 @@ typedef struct
     unsigned int columns;
     uint64_t last_time_us;
     bool have_sample;
+    bool has_acceleration_column;
 } feedback_csv_reader;
 
 /* Return 1 for a sample, 0 for EOF, or -1 after reporting a read or format error. */

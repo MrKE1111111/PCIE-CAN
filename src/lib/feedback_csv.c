@@ -7,8 +7,10 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,6 +33,7 @@ static struct
     pthread_mutex_t lock;
     pthread_cond_t ready;
     pthread_t writer;
+    atomic_bool active;
     FILE *output;
     bool stopping;
     size_t slot;
@@ -124,6 +127,13 @@ int feedback_csv_start(const char *directory, unsigned int index, size_t slot,
     if (output == NULL) {
         return -1;
     }
+    if (flock(fileno(output), LOCK_EX | LOCK_NB) != 0) {
+        int saved_error = errno;
+        fclose(output);
+        unlink(recording.path);
+        errno = saved_error;
+        return -1;
+    }
     if (fputs(FEEDBACK_CSV_HEADER "\n", output) == EOF ||
         fflush(output) != 0 || clock_gettime(CLOCK_MONOTONIC, &monotonic) != 0) {
         error = errno != 0 ? errno : EIO;
@@ -142,6 +152,7 @@ int feedback_csv_start(const char *directory, unsigned int index, size_t slot,
         error = pthread_create(&recording.writer, NULL, write_feedback, output);
         if (error == 0) {
             recording.output = output;
+            atomic_store_explicit(&recording.active, true, memory_order_release);
         }
         pthread_mutex_unlock(&recording.lock);
     }
@@ -155,9 +166,15 @@ int feedback_csv_start(const char *directory, unsigned int index, size_t slot,
     return 0;
 }
 
+bool feedback_csv_active(void)
+{
+    return atomic_load_explicit(&recording.active, memory_order_acquire);
+}
+
 void feedback_csv_record(size_t slot, uint64_t monotonic_us, float velocity, float torque,
                          float position_rad)
 {
+    if (!feedback_csv_active()) return;
     pthread_mutex_lock(&recording.lock);
     if (!recording.stopping && recording.output != NULL &&
         slot == recording.slot && monotonic_us >= recording.started_us) {
@@ -186,6 +203,7 @@ int feedback_csv_stop(feedback_csv_result *result)
         return 0;
     }
     result->path = recording.path;
+    atomic_store_explicit(&recording.active, false, memory_order_release);
     recording.stopping = true;
     pthread_cond_signal(&recording.ready);
     pthread_mutex_unlock(&recording.lock);

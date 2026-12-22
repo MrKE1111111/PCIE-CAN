@@ -46,6 +46,7 @@ static const char *const console_command_words[] = {
     "mit_zero_set_all", "mit_zero_set_single", "mit_enable_all", "mit_disable_all",
     "mit_enable_single", "mit_disable_single", "mit_set", "stand_up", "stand_sine",
     "speed", "position", "position_sine", "feedback_start", "feedback_stop",
+    "joint_move", "joint_cycle", "joint_fourier", "joint_status", "joint_stop",
     "reg_read", "reg_write", "reg_save", "reg_info",
     "flash_single", "flash_all", "flash_debug",
     "motor_dbg", "can_dbg",
@@ -56,10 +57,12 @@ static const char *const console_command_words[] = {
 #include "lib/core.c"
 #include "lib/display.c"
 #include "lib/control.c"
+#include "lib/joint_group_control.c"
 #include "lib/flash.c"
 #include "lib/debug.c"
 #include "lib/terminal.c"
 
+#ifndef MOTOR_CONSOLE_NO_MAIN
 int main(int argc, char **argv)
 {
     char resolved_config_path[PATH_LEN];
@@ -68,6 +71,9 @@ int main(int argc, char **argv)
     int opt;
     int ret;
     bool check_config = false;
+    bool check_rt = false;
+    console_rt_config rt_config;
+    char rt_error[192];
     bool show_help = false;
     bool config_explicit = false;
     const char *language_override = NULL;
@@ -75,17 +81,20 @@ int main(int argc, char **argv)
     static const struct option options[] = {
         {"config", required_argument, NULL, 'c'},
         {"check-config", no_argument, NULL, 'C'},
+        {"check-rt", no_argument, NULL, 'R'},
         {"language", required_argument, NULL, 'l'},
         {"help", no_argument, NULL, 'h'},
         {0, 0, 0, 0},
     };
 
-    while ((opt = getopt_long(argc, argv, "c:Cl:h", options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:CRl:h", options, NULL)) != -1) {
         if (opt == 'c') {
             config_path = optarg;
             config_explicit = true;
         } else if (opt == 'C') {
             check_config = true;
+        } else if (opt == 'R') {
+            check_rt = true;
         } else if (opt == 'l') {
             if (strcmp(optarg, "zh") != 0 && strcmp(optarg, "en") != 0) {
                 printf("用法：--language zh|en\n");
@@ -129,7 +138,11 @@ int main(int argc, char **argv)
                                 sizeof(console_command_words[0]);
     update_boot_ids(&state);
     rx_ring_init(&state.rx);
-    frame_ring_init(&state.frames);
+    ret = frame_ring_init(&state.frames);
+    if (ret != 0) {
+        fprintf(stderr, "frame_ring_init(PRIO_INHERIT): %s\n", strerror(ret));
+        return 1;
+    }
     if (language_override != NULL) {
         state.language_override_active = true;
         state.chinese_override = strcmp(language_override, "zh") == 0;
@@ -145,11 +158,34 @@ int main(int argc, char **argv)
                "configuration check passed; no PCI/CAN initialization performed"));
         return 0;
     }
+    ret = console_rt_config_read(&rt_config, rt_error, sizeof rt_error);
+    if (ret != 0) {
+        fprintf(stderr, "rt_config: %s\n", rt_error);
+        return 1;
+    }
+    console_rt_print_config(&rt_config);
+    if (check_rt) {
+        console_rt_thread_status status;
+        ret = console_rt_probe(&rt_config, &status, rt_error, sizeof rt_error);
+        if (ret != 0) {
+            fprintf(stderr, "check_rt: failed: %s\n", rt_error);
+            return 1;
+        }
+        console_rt_print_status(&status);
+        puts("check_rt: passed; PCI/CAN not initialized; no motor commands sent; "
+             "driver CPU setting is not exercised by this probe");
+        return 0;
+    }
     console_prefetch_firmware(&state);
+    ret = console_rt_prepare_process(&rt_config, rt_error, sizeof rt_error);
+    if (ret != 0) {
+        fprintf(stderr, "rt_setup: %s\n", rt_error);
+        return 1;
+    }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    if (bxi_pci_init(can_rx_callback, &state, -1) == -1) {
+    if (bxi_pci_init(can_rx_callback, &state, rt_config.pci_cpu) == -1) {
         fprintf(stderr, "%s\n", console_text(&state,
                 "PCI/CAN 初始化失败：bxi_pci_init",
                 "bxi_pci_init failed"));
@@ -157,6 +193,7 @@ int main(int argc, char **argv)
     }
     state.pci_started = true;
     ret = console_terminal(&state);
+    console_joint_destroy(&state);
     if (state.motor_power_on) {
         fprintf(stderr, "%s\n", console_text(&state,
                 "警告：终端停止时电机仍处于上电状态，正在执行安全下电",
@@ -172,3 +209,4 @@ int main(int argc, char **argv)
     }
     return ret == 0 ? 0 : 1;
 }
+#endif

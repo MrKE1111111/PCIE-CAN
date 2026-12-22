@@ -143,7 +143,7 @@ motor_types:
     mit_t_max: 40.0
     mit_kp_max: 500.0
     mit_kd_max: 5.0
-    control_inertia: 0.00424198
+    control_inertia: 0.038177782
     control_viscous_friction: 0.0
     control_vel_damping_ratio: 2.0
     control_vel_natural_freq_rad_s: 10.0
@@ -223,7 +223,7 @@ motor_types:
     mit_t_max: 80.0
     mit_kp_max: 500.0
     mit_kd_max: 5.0
-    control_inertia: 0.0137351
+    control_inertia: 0.1205255025
     control_viscous_friction: 0.0
     control_vel_damping_ratio: 2.0
     control_vel_natural_freq_rad_s: 10.0

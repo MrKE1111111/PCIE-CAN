@@ -1,0 +1,1358 @@
+/* Generic joint-group execution. Included by main.c after control.c.
+ * Reuses console_control_torque() unchanged; group size comes from CSV.
+ */
+#include "joint_trajectory.h"
+#include "joint_cycle.h"
+#include "joint_fourier.h"
+#include "joint_fourier_csv.h"
+#include "joint_feedback_csv.h"
+#include <stdarg.h>
+
+typedef struct
+{
+    unsigned int index;
+    double first;
+    double second;
+} console_joint_cycle_request;
+
+typedef struct
+{
+    const char *path;
+    unsigned int period_ms;
+    unsigned int repetitions;
+} console_joint_fourier_request;
+
+typedef enum
+{
+    JOINT_GROUP_ACQUIRING,
+    JOINT_GROUP_MOVING,
+    JOINT_GROUP_HOLDING,
+    JOINT_GROUP_STOPPED,
+    JOINT_GROUP_FAILED,
+} joint_group_phase;
+
+typedef struct
+{
+    motor_map_entry motor;
+    size_t slot;
+    bxi_motor_limits wire_limits;
+    joint_motion_limit motion_limit;
+    console_control_config control;
+    double tracking_error_max;
+    bool aux_enabled;
+    bxi_motor_reply reply;
+    uint64_t feedback_us;
+    uint64_t integrated_us;
+    uint64_t logged_feedback_us;
+    double integral;
+    double target_velocity;
+    float torque;
+    double error_squared_sum;
+    double error_max;
+    size_t samples;
+} joint_group_member;
+
+typedef struct
+{
+    bxi_motor_reply reply;
+    double start_position;
+    double goal_position;
+    double target;
+    double trajectory_velocity;
+    double trajectory_acceleration;
+    double target_velocity;
+    double torque;
+    double rms_error;
+    double max_error;
+    uint64_t feedback_us;
+} joint_group_status;
+
+typedef struct joint_group_control
+{
+    flash_state *state;
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t startup_cond;
+    bool startup_done;
+    int startup_result;
+    char startup_error[192];
+    console_rt_config rt_config;
+    console_rt_thread_status rt_status;
+    console_rt_timing timing;
+    console_rt_timing timing_max;
+    bool active;
+    bool joined;
+    bool stop;
+    bool pending;
+    bool relative;
+    bool request_cycling;
+    size_t request_cycle_member;
+    double request_cycle_first;
+    double request_cycle_second;
+    bool cycling;
+    bool request_fourier;
+    bool fourier_active;
+    double request_period_s;
+    uint64_t request_repetitions;
+    joint_fourier_profile request_profile;
+    joint_fourier_profile active_profile;
+    joint_fourier fourier;
+    joint_fourier_sample_info fourier_info;
+    bool canfd;
+    bool previous_can_output;
+    bool previous_motor_input;
+    joint_group_phase phase;
+    char reason[96];
+    char name[MOTOR_NAME_LEN];
+    size_t count;
+    unsigned int requested_duration_ms;
+    uint64_t cycles;
+    uint64_t overruns;
+    joint_group_member *members;
+    joint_group_status *status;
+    joint_feedback_sample *telemetry;
+    uint64_t trajectory_id;
+    joint_motion_limit *limits;
+    double *storage;
+    double *request;
+    double *start;
+    double *target;
+    double *position;
+    double *velocity;
+    double *acceleration;
+    double *candidate_start;
+    double *candidate_target;
+    joint_trajectory trajectory;
+    joint_cycle cycle;
+    joint_cycle_sample_info cycle_info;
+} joint_group_control;
+
+static void console_joint_reason(joint_group_control *group, const char *format, ...)
+{
+    va_list arguments;
+
+    va_start(arguments, format);
+    pthread_mutex_lock(&group->lock);
+    vsnprintf(group->reason, sizeof(group->reason), format, arguments);
+    pthread_mutex_unlock(&group->lock);
+    va_end(arguments);
+}
+
+static const char *console_joint_phase_name(joint_group_phase phase)
+{
+    switch (phase) {
+    case JOINT_GROUP_ACQUIRING: return "acquiring";
+    case JOINT_GROUP_MOVING: return "moving";
+    case JOINT_GROUP_HOLDING: return "holding";
+    case JOINT_GROUP_STOPPED: return "stopped";
+    case JOINT_GROUP_FAILED: return "failed";
+    }
+    return "unknown";
+}
+
+static bool console_joint_active(const flash_state *state)
+{
+    joint_group_control *group = state->joint_group;
+    bool active = false;
+
+    if (group != NULL) {
+        pthread_mutex_lock(&group->lock);
+        active = group->active;
+        pthread_mutex_unlock(&group->lock);
+    }
+    return active;
+}
+
+static void console_joint_free(joint_group_control *group)
+{
+    if (group != NULL) {
+        free(group->members);
+        free(group->status);
+        free(group->telemetry);
+        free(group->limits);
+        free(group->storage);
+        joint_fourier_profile_free(&group->request_profile);
+        joint_fourier_profile_free(&group->active_profile);
+        pthread_cond_destroy(&group->startup_cond);
+        pthread_mutex_destroy(&group->lock);
+        free(group);
+    }
+}
+
+static int console_joint_number(const char *text, double *value)
+{
+    char *end;
+
+    errno = 0;
+    *value = strtod(text, &end);
+    return errno == 0 && end != text && *trim_space(end) == '\0' && isfinite(*value) ? 0 : -1;
+}
+
+/* This loader knows motor indices, but has no left/right-arm special cases. */
+static joint_group_control *console_joint_load_group(flash_state *state,
+                                                     const char *path, const char *name)
+{
+    joint_group_control *group;
+    FILE *input;
+    char line[LINE_LEN];
+    size_t line_no = 0u;
+
+    if (name == NULL || name[0] == '\0' || strlen(name) >= MOTOR_NAME_LEN ||
+        state->config.entry_count == 0u) {
+        return NULL;
+    }
+    input = fopen(path, "r");
+    if (input == NULL) {
+        fprintf(stderr, "joint_move: %s: %s\n", path, strerror(errno));
+        return NULL;
+    }
+    group = calloc(1u, sizeof(*group));
+    if (group == NULL) {
+        fclose(input);
+        return NULL;
+    }
+    if (console_rt_mutex_init(&group->lock) != 0) {
+        fclose(input);
+        free(group);
+        return NULL;
+    }
+    if (pthread_cond_init(&group->startup_cond, NULL) != 0) {
+        pthread_mutex_destroy(&group->lock);
+        fclose(input);
+        free(group);
+        return NULL;
+    }
+    group->members = calloc(state->config.entry_count, sizeof(*group->members));
+    if (group->members == NULL) {
+        goto fail;
+    }
+    group->state = state;
+    group->canfd = state->debug_use_canfd;
+    snprintf(group->name, sizeof(group->name), "%s", name);
+    while (fgets(line, sizeof(line), input) != NULL) {
+        char *column[7];
+        char *cursor;
+        char *comment;
+        unsigned int index;
+        double values[5];
+        const motor_map_entry *motor;
+        joint_group_member *joint;
+        size_t slot;
+
+        line_no++;
+        if (strchr(line, '\n') == NULL && !feof(input)) {
+            goto bad_line;
+        }
+        comment = strchr(line, '#');
+        if (comment != NULL) {
+            *comment = '\0';
+        }
+        cursor = trim_space(line);
+        if (*cursor == '\0') {
+            continue;
+        }
+        for (size_t i = 0u; i < 7u; i++) {
+            column[i] = strsep(&cursor, ",");
+            if (column[i] == NULL) {
+                goto bad_line;
+            }
+            column[i] = trim_space(column[i]);
+        }
+        if (cursor != NULL) {
+            goto bad_line;
+        }
+        if (strcmp(column[0], "group") == 0 && strcmp(column[1], "index") == 0) {
+            continue;
+        }
+        if (strcmp(column[0], name) != 0) {
+            continue;
+        }
+        if (group->count >= state->config.entry_count ||
+            parse_uint_arg(column[1], &index) != 0) {
+            goto bad_line;
+        }
+        for (size_t i = 0u; i < 5u; i++) {
+            if (console_joint_number(column[i + 2u], &values[i]) != 0) {
+                goto bad_line;
+            }
+        }
+        motor = console_motor_by_index(state, index, &slot);
+        if (motor == NULL) {
+            goto bad_line;
+        }
+        for (size_t i = 0u; i < group->count; i++) {
+            if (group->members[i].slot == slot) {
+                goto bad_line;
+            }
+        }
+        joint = &group->members[group->count];
+        joint->motor = *motor;
+        joint->slot = slot;
+        joint->wire_limits = *limits_for_entry(state, motor);
+        joint->control.position_mode = true;
+        joint->motion_limit = (joint_motion_limit){values[0], values[1], values[2], values[3]};
+        joint->tracking_error_max = values[4];
+        if (console_load_closed_loop_defaults(state, motor, &joint->control) != 0 ||
+            values[0] >= values[1] || values[2] <= 0.0 || values[3] <= 0.0 || values[4] <= 0.0 ||
+            values[0] < joint->wire_limits.p_min || values[1] > joint->wire_limits.p_max ||
+            joint->wire_limits.p_min > 0.0f || joint->wire_limits.p_max < 0.0f ||
+            joint->wire_limits.kp_min != 0.0f || joint->wire_limits.kd_min != 0.0f ||
+            values[2] > joint->control.max_velocity || values[2] > joint->wire_limits.v_max ||
+            values[2] > -joint->wire_limits.v_min || joint->control.max_torque <= 0.0f ||
+            joint->control.max_torque > fminf(-joint->wire_limits.t_min, joint->wire_limits.t_max)) {
+            goto bad_line;
+        }
+        joint->control.max_velocity = (float)values[2];
+        group->count++;
+    }
+    if (ferror(input) || group->count == 0u) {
+        fprintf(stderr, "joint_move: group '%s' missing/empty or unreadable: %s\n", name, path);
+        goto fail;
+    }
+    group->status = calloc(group->count, sizeof(*group->status));
+    group->telemetry = calloc(group->count, sizeof(*group->telemetry));
+    group->limits = calloc(group->count, sizeof(*group->limits));
+    group->storage = calloc(group->count * 8u, sizeof(*group->storage));
+    if (group->status == NULL || group->telemetry == NULL || group->limits == NULL || group->storage == NULL) {
+        goto fail;
+    }
+    group->request = group->storage;
+    group->start = group->request + group->count;
+    group->target = group->start + group->count;
+    group->position = group->target + group->count;
+    group->velocity = group->position + group->count;
+    group->acceleration = group->velocity + group->count;
+    group->candidate_start = group->acceleration + group->count;
+    group->candidate_target = group->candidate_start + group->count;
+    for (size_t i = 0u; i < group->count; i++) {
+        group->limits[i] = group->members[i].motion_limit;
+    }
+    fclose(input);
+    return group;
+
+bad_line:
+    fprintf(stderr, "joint_move: invalid group configuration: %s:%zu\n", path, line_no);
+fail:
+    fclose(input);
+    console_joint_free(group);
+    return NULL;
+}
+
+/* Send directly to an explicit member: do not change the existing console's
+ * selected bus/id/limits, and do not call its single-motor execution loop. */
+static int console_joint_send(joint_group_control *group, size_t i, bool disable)
+{
+    joint_group_member *joint = &group->members[i];
+    canfd_packet packet;
+    int ret;
+
+    memset(&packet, 0, sizeof(packet));
+    packet.bus = joint->motor.bus;
+    packet.frame.can_id = joint->motor.id;
+    packet.frame.len = BXI_MOTOR_MIT_LEN;
+    packet.frame.flags = group->canfd ? CANFD_BRS | CANFD_FDF : 0u;
+    if (disable) {
+        bxi_motor_pack_special(packet.frame.data, BXI_MOTOR_CMD_DISABLE);
+    } else {
+        bxi_motor_pack_mit(packet.frame.data, &joint->wire_limits,
+                           0.0f, 0.0f, 0.0f, 0.0f, joint->torque);
+    }
+    ret = canfd_send_packet(&packet, 1u);
+    group->state->can_stats[packet.bus].tx_packets++;
+    if (ret < 0) {
+        group->state->can_stats[packet.bus].tx_failed++;
+    }
+    return ret < 0 ? -1 : 0;
+}
+
+/* Consume the ring once for the entire group. Filtering it separately for
+ * each motor would discard the other motors' replies. */
+static int console_joint_collect(joint_group_control *group, uint64_t first_us)
+{
+    rx_can_frame frame;
+
+    for (size_t n = 0u; n < FRAME_RING_SIZE &&
+         frame_ring_pop(&group->state->frames, &frame, 0u); n++) {
+        for (size_t i = 0u; i < group->count; i++) {
+            joint_group_member *joint = &group->members[i];
+            bxi_motor_reply reply;
+            int ret;
+
+            if (frame.bus != joint->motor.bus || frame.monotonic_us < first_us ||
+                frame.monotonic_us <= joint->feedback_us ||
+                !mit_reply_frame_matches(&frame, joint->motor.id)) {
+                continue;
+            }
+            ret = joint->aux_enabled ?
+                bxi_motor_unpack_reply(frame.data, frame.len, &joint->wire_limits, &reply) :
+                bxi_motor_unpack_reply_legacy_ntc(frame.data, frame.len, &joint->wire_limits, &reply);
+            if (ret != 0 || !isfinite(reply.position) || !isfinite(reply.velocity) ||
+                !isfinite(reply.torque) ||
+                (reply.aux_valid && reply.aux_payload_valid && reply.aux_id == 0x7u &&
+                 (reply.aux_payload & (1u << 4)) == 0u)) {
+                console_joint_reason(group, "invalid_or_disabled_feedback index=%02u",
+                         joint->motor.index);
+                return -1;
+            }
+            joint->reply = reply;
+            joint->feedback_us = frame.monotonic_us;
+            break;
+        }
+    }
+    return 0;
+}
+
+static bool console_joint_fresh(const joint_group_control *group, uint64_t now)
+{
+    for (size_t i = 0u; i < group->count; i++) {
+        uint64_t stamp = group->members[i].feedback_us;
+
+        if (stamp == 0u || stamp > now || now - stamp >= CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Shared execution boundary for relative requests and future absolute IK/FK
+ * targets. q_A is captured from fresh group feedback, not from old references. */
+static int console_joint_prepare_trajectory(joint_group_control *group)
+{
+    size_t bad_joint;
+    joint_trajectory candidate;
+    joint_cycle candidate_cycle;
+    joint_fourier candidate_fourier;
+    int ret;
+
+    pthread_mutex_lock(&group->lock);
+    if (!group->pending) {
+        pthread_mutex_unlock(&group->lock);
+        return 0;
+    }
+    for (size_t i = 0u; i < group->count; i++) {
+        if (fabs(group->members[i].reply.velocity) > 0.1) {
+            group->pending = false;
+            joint_fourier_profile_free(&group->request_profile);
+            pthread_mutex_unlock(&group->lock);
+            fprintf(stderr, "joint_move: rejected; index=%02u is not stationary\n",
+                    group->members[i].motor.index);
+            return 1;
+        }
+        group->candidate_start[i] = group->members[i].reply.position;
+    }
+    if (group->request_fourier) {
+        joint_fourier_profile *p = &group->request_profile;
+        for (size_t i = 0u; i < group->count; i++) {
+            if (!p->configured[i]) p->offset[i] = group->candidate_start[i];
+            group->candidate_target[i] = p->offset[i];
+            for (size_t k = 0u; k < p->harmonics; k++) {
+                group->candidate_target[i] += p->cosine[i * p->harmonics + k];
+            }
+        }
+        ret = joint_fourier_init(&candidate_fourier, group->count, p->harmonics,
+                                  group->candidate_start, p->offset, p->sine, p->cosine,
+                                  group->request_period_s, group->requested_duration_ms / 1000.0,
+                                  group->request_repetitions, group->limits, &bad_joint);
+    } else if (group->request_cycling) {
+        memcpy(group->candidate_target, group->candidate_start,
+               group->count * sizeof(*group->candidate_target));
+        group->candidate_target[group->request_cycle_member] = group->request_cycle_first;
+        ret = joint_cycle_init(&candidate_cycle, group->count, group->request_cycle_member,
+                                group->candidate_start, group->request_cycle_first,
+                                group->request_cycle_second, group->requested_duration_ms / 1000.0,
+                                group->limits, &bad_joint);
+    } else if (group->relative) {
+        ret = joint_target_from_delta(group->count, group->candidate_start, group->request,
+                                       group->candidate_target);
+        bad_joint = group->count;
+    } else {
+        memcpy(group->candidate_target, group->request, group->count * sizeof(*group->target));
+        ret = 0;
+    }
+    if (ret == 0 && !group->request_fourier) {
+        ret = joint_trajectory_init(&candidate, group->count, group->candidate_start, group->candidate_target,
+                                     group->requested_duration_ms / 1000.0,
+                                     group->limits, &bad_joint);
+    } else if (ret != 0 && !group->request_cycling && !group->request_fourier) {
+        bad_joint = group->count;
+    }
+    group->pending = false;
+    if (ret != 0) {
+        joint_fourier_profile_free(&group->request_profile);
+        pthread_mutex_unlock(&group->lock);
+        fprintf(stderr, "joint_move: rejected; position or speed/acceleration envelope exceeds limits, member=%zu\n",
+                bad_joint);
+        return 1;
+    }
+    memcpy(group->start, group->candidate_start, group->count * sizeof(*group->start));
+    memcpy(group->target, group->candidate_target, group->count * sizeof(*group->target));
+    group->fourier_active = group->request_fourier;
+    joint_fourier_profile_free(&group->active_profile);
+    if (group->fourier_active) {
+        group->active_profile = group->request_profile;
+        memset(&group->request_profile, 0, sizeof(group->request_profile));
+        group->fourier = candidate_fourier;
+        group->fourier.initial = group->start;
+        memset(&group->fourier_info, 0, sizeof(group->fourier_info));
+    } else {
+        group->trajectory = candidate;
+        group->trajectory.start = group->start;
+        group->trajectory.target = group->target;
+    }
+    group->cycling = group->request_cycling;
+    if (group->cycling) {
+        group->cycle = candidate_cycle;
+        group->cycle.initial = group->start;
+        memset(&group->cycle_info, 0, sizeof(group->cycle_info));
+    }
+    group->phase = JOINT_GROUP_MOVING;
+    group->trajectory_id++;
+    pthread_mutex_unlock(&group->lock);
+    return 2;
+}
+
+static void console_joint_publish(joint_group_control *group, const console_rt_timing *timing)
+{
+    pthread_mutex_lock(&group->lock);
+    group->timing = *timing;
+    if (timing->wake_late_us > group->timing_max.wake_late_us)
+        group->timing_max.wake_late_us = timing->wake_late_us;
+    if (timing->compute_us > group->timing_max.compute_us)
+        group->timing_max.compute_us = timing->compute_us;
+    if (timing->send_us > group->timing_max.send_us)
+        group->timing_max.send_us = timing->send_us;
+    for (size_t i = 0u; i < group->count; i++) {
+        joint_group_member *joint = &group->members[i];
+        joint_group_status *status = &group->status[i];
+
+        *status = (joint_group_status){
+            .reply = joint->reply,
+            .start_position = group->cycling && i == group->cycle.member ?
+                              group->cycle_info.segment_start : group->start[i],
+            .goal_position = group->cycling && i == group->cycle.member ?
+                             group->cycle_info.segment_target : group->target[i],
+            .target = group->position[i],
+            .trajectory_velocity = group->velocity[i],
+            .trajectory_acceleration = group->acceleration[i],
+            .target_velocity = joint->target_velocity,
+            .torque = joint->torque,
+            .rms_error = joint->samples != 0u ? sqrt(joint->error_squared_sum / joint->samples) : 0.0,
+            .max_error = joint->error_max,
+            .feedback_us = joint->feedback_us,
+        };
+    }
+    if (group->fourier_active && group->fourier_info.stage == JOINT_FOURIER_HOLD) {
+        group->phase = JOINT_GROUP_HOLDING;
+    }
+    group->cycles++;
+    pthread_mutex_unlock(&group->lock);
+}
+
+static void console_joint_log_feedback(joint_group_control *group, uint64_t now,
+                                       uint64_t trajectory_us, uint64_t loop_dt_us, bool valid)
+{
+    if (!joint_feedback_csv_active()) return;
+    joint_feedback_context context = {
+        .control_us = now, .control_cycle = group->cycles + (valid ? 0u : 1u),
+        .trajectory_id = group->trajectory_id,
+        .elapsed_us = trajectory_us && now >= trajectory_us ? now - trajectory_us : 0,
+        .loop_dt_us = loop_dt_us, .overruns = group->overruns,
+        .wake_late_us = group->timing.wake_late_us,
+        .compute_us = group->timing.compute_us,
+        .send_us = group->timing.send_us,
+        .mode = group->fourier_active ? "fourier" : (group->cycling ? "cycle" : "point"),
+        .phase = valid ? console_joint_phase_name(group->phase) : "failed",
+        .stage = "point", .valid = valid,
+    };
+    if (group->cycling) {
+        context.stage = group->cycle_info.stage == JOINT_CYCLE_APPROACH ? "approach_first" :
+            (group->cycle_info.stage == JOINT_CYCLE_TO_SECOND ? "to_second" : "to_first");
+        context.completed_cycles = group->cycle_info.completed_cycles;
+    } else if (group->fourier_active) {
+        const char *stages[] = {"ramp_in", "periodic", "ramp_out", "holding"};
+        context.stage = stages[group->fourier_info.stage];
+        context.completed_cycles = group->fourier_info.completed_periods;
+    }
+    snprintf(context.reason, sizeof(context.reason), "%s", group->reason);
+    for (size_t i = 0; i < group->count; i++) {
+        joint_group_member *joint = &group->members[i];
+        joint_feedback_sample *sample = &group->telemetry[i];
+        sample->index = joint->motor.index;
+        sample->bus = joint->motor.bus;
+        sample->id = joint->motor.id;
+        sample->feedback_us = joint->feedback_us;
+        sample->position = joint->reply.position;
+        sample->velocity = joint->reply.velocity;
+        sample->torque_feedback = joint->reply.torque;
+        sample->start = group->cycling && i == group->cycle.member ? group->cycle_info.segment_start : group->start[i];
+        sample->goal = group->cycling && i == group->cycle.member ? group->cycle_info.segment_target : group->target[i];
+        sample->target = group->position[i];
+        sample->trajectory_velocity = group->velocity[i];
+        sample->trajectory_acceleration = group->acceleration[i];
+        sample->target_velocity = joint->target_velocity;
+        sample->torque_command = joint->torque;
+        sample->integral = joint->integral;
+        sample->torque_limit = joint->control.max_torque;
+        sample->velocity_limit = joint->control.max_velocity;
+        sample->feedback_fresh = joint->feedback_us != joint->logged_feedback_us;
+    }
+    if (joint_feedback_csv_record(group->name, group->count, &context, group->telemetry)) {
+        for (size_t i = 0; i < group->count; i++) group->members[i].logged_feedback_us = group->members[i].feedback_us;
+    }
+}
+
+static void *console_joint_worker(void *argument)
+{
+    joint_group_control *group = argument;
+    uint64_t first_us;
+    uint64_t next_us;
+    uint64_t trajectory_us = 0u;
+    uint64_t previous_loop_us = 0u;
+    uint64_t loop_dt_us = 0u;
+    bool acquired = false;
+    bool failed = false;
+
+    /* Startup is acknowledged before any control frame or feedback deadline.
+     * The parent prepares process memory before creating this thread. */
+    console_rt_thread_status status;
+    char startup_error[192];
+    int startup_result = console_rt_apply_thread(&group->rt_config, &status,
+                                                  startup_error, sizeof startup_error);
+    pthread_mutex_lock(&group->lock);
+    group->rt_status = status;
+    group->startup_result = startup_result;
+    snprintf(group->startup_error, sizeof group->startup_error, "%s", startup_error);
+    group->startup_done = true;
+    if (startup_result) {
+        snprintf(group->reason, sizeof group->reason, "rt_setup_failed");
+        group->phase = JOINT_GROUP_FAILED;
+        group->active = false;
+    }
+    pthread_cond_signal(&group->startup_cond);
+    pthread_mutex_unlock(&group->lock);
+    if (startup_result) return NULL;
+    first_us = monotonic_time_us();
+    next_us = first_us;
+
+    while (!stop_requested) {
+        uint64_t now;
+        uint64_t wake_us;
+        uint64_t send_begin_us;
+        console_rt_timing timing = {0};
+        bool stopping;
+
+        pthread_mutex_lock(&group->lock);
+        stopping = group->stop;
+        pthread_mutex_unlock(&group->lock);
+        if (stopping) {
+            break;
+        }
+        console_control_sleep_until(next_us);
+        now = monotonic_time_us();
+        wake_us = now;
+        timing.wake_late_us = now > next_us ? now - next_us : 0;
+        loop_dt_us = previous_loop_us ? now - previous_loop_us : 0;
+        previous_loop_us = now;
+        for (size_t i = 0; i < group->count; i++) {
+            group->telemetry[i].control_updated = false;
+            group->telemetry[i].control_dt_us = 0;
+            group->telemetry[i].send_status = 0;
+        }
+        next_us += CONSOLE_CONTROL_PERIOD_US;
+        if (next_us <= now) {
+            next_us = now + CONSOLE_CONTROL_PERIOD_US;
+            pthread_mutex_lock(&group->lock);
+            group->overruns++;
+            pthread_mutex_unlock(&group->lock);
+        }
+        if (console_joint_collect(group, first_us) != 0) {
+            failed = true;
+            break;
+        }
+        now = monotonic_time_us();
+        if (!console_joint_fresh(group, now)) {
+            if (acquired || now - first_us >= CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US) {
+                console_joint_reason(group, "feedback_timeout");
+                failed = true;
+                break;
+            }
+            /* Bootstrap feedback using the last reported, limited torque.
+             * No position target is issued until every member replies. */
+        } else {
+            int planned;
+
+            planned = console_joint_prepare_trajectory(group);
+            if (!acquired && planned != 2) {
+                console_joint_reason(group, "initial_target_rejected");
+                failed = true;
+                break;
+            }
+            if (planned == 2) {
+                trajectory_us = now;
+            }
+            acquired = true;
+            double elapsed_s = (now - trajectory_us) / 1000000.0;
+            int sample_result;
+            if (group->fourier_active) {
+                joint_fourier_sample_info info;
+                sample_result = joint_fourier_sample(&group->fourier, elapsed_s, group->position,
+                                                       group->velocity, group->acceleration, &info);
+                if (sample_result == 0) {
+                    pthread_mutex_lock(&group->lock);
+                    group->fourier_info = info;
+                    pthread_mutex_unlock(&group->lock);
+                }
+            } else if (group->cycling) {
+                joint_cycle_sample_info info;
+                sample_result = joint_cycle_sample(&group->cycle, elapsed_s, group->position,
+                                                     group->velocity, group->acceleration, &info);
+                if (sample_result == 0) {
+                    pthread_mutex_lock(&group->lock);
+                    group->cycle_info = info;
+                    pthread_mutex_unlock(&group->lock);
+                }
+            } else {
+                sample_result = joint_trajectory_sample(&group->trajectory, elapsed_s,
+                                                         group->position, group->velocity,
+                                                         group->acceleration);
+            }
+            if (sample_result != 0) {
+                console_joint_reason(group, "invalid_reference");
+                failed = true;
+                break;
+            }
+            if (!group->cycling && !group->fourier_active && elapsed_s >= group->trajectory.duration_s) {
+                pthread_mutex_lock(&group->lock);
+                group->phase = JOINT_GROUP_HOLDING;
+                pthread_mutex_unlock(&group->lock);
+            }
+            /* Validate/compute every member before transmitting this cycle. */
+            for (size_t i = 0u; i < group->count; i++) {
+                joint_group_member *joint = &group->members[i];
+                double error = group->position[i] - joint->reply.position;
+                double dt;
+
+                if (joint->reply.position < joint->motion_limit.position_min ||
+                    joint->reply.position > joint->motion_limit.position_max ||
+                    fabs(error) > joint->tracking_error_max) {
+                    console_joint_reason(group, "position_or_tracking_limit index=%02u",
+                             joint->motor.index);
+                    failed = true;
+                    break;
+                }
+                if (joint->feedback_us == joint->integrated_us) {
+                    continue;
+                }
+                dt = joint->integrated_us == 0u ? 0.0 :
+                     (joint->feedback_us - joint->integrated_us) / 1000000.0;
+                joint->torque = console_control_torque(&joint->control, &joint->reply,
+                    group->position[i], group->velocity[i], dt,
+                    &joint->integral, &joint->target_velocity);
+                group->telemetry[i].control_updated = true;
+                group->telemetry[i].control_dt_us = (uint64_t)llround(dt * 1000000.0);
+                joint->integrated_us = joint->feedback_us;
+                if (!isfinite(joint->torque) || !isfinite(joint->target_velocity)) {
+                    console_joint_reason(group, "nonfinite_control index=%02u",
+                             joint->motor.index);
+                    failed = true;
+                    break;
+                }
+                joint->error_squared_sum += error * error;
+                joint->error_max = fmax(joint->error_max, fabs(error));
+                joint->samples++;
+            }
+        }
+        if (failed) {
+            break;
+        }
+        send_begin_us = monotonic_time_us();
+        timing.compute_us = send_begin_us - wake_us;
+        for (size_t i = 0u; i < group->count; i++) {
+            if (console_joint_send(group, i, false) != 0) {
+                group->telemetry[i].send_status = -1;
+                console_joint_reason(group, "send_error index=%02u",
+                         group->members[i].motor.index);
+                failed = true;
+                break;
+            }
+            group->telemetry[i].send_status = 1;
+        }
+        if (failed) {
+            break;
+        }
+        timing.send_us = monotonic_time_us() - send_begin_us;
+        console_joint_publish(group, &timing);
+        if (acquired) console_joint_log_feedback(group, now, trajectory_us, loop_dt_us, true);
+    }
+    if (failed) console_joint_log_feedback(group, monotonic_time_us(), trajectory_us, loop_dt_us, false);
+    /* Shutdown must still send to ALL selected members after SIGINT or a
+     * failure on one member. Do not rely on loops guarded by stop_requested. */
+    for (size_t i = 0u; i < group->count; i++) {
+        group->members[i].torque = 0.0f;
+        if (console_joint_send(group, i, false) != 0) {
+            failed = true;
+        }
+    }
+    for (size_t i = 0u; i < group->count; i++) {
+        bool sent = false;
+
+        for (unsigned int attempt = 0u; attempt < 3u && !sent; attempt++) {
+            sent = console_joint_send(group, i, true) == 0;
+        }
+        if (!sent) {
+            failed = true;
+            console_joint_reason(group, "disable_send_error index=%02u",
+                     group->members[i].motor.index);
+        }
+    }
+    pthread_mutex_lock(&group->lock);
+    group->phase = failed ? JOINT_GROUP_FAILED : JOINT_GROUP_STOPPED;
+    if (group->reason[0] == '\0') {
+        snprintf(group->reason, sizeof(group->reason), "%s",
+                 failed ? "shutdown_send_error" : (stop_requested ? "interrupted" : "requested_stop"));
+    }
+    group->active = false;
+    pthread_mutex_unlock(&group->lock);
+    fprintf(stderr, "\njoint_move: group=%s %s reason=%s; disable frames sent to selected joints\n",
+            group->name, failed ? "failed" : "stopped", group->reason);
+    return NULL;
+}
+
+static void console_joint_stop(flash_state *state)
+{
+    joint_group_control *group = state->joint_group;
+
+    if (group != NULL && !group->joined) {
+        pthread_mutex_lock(&group->lock);
+        group->stop = true;
+        pthread_mutex_unlock(&group->lock);
+        pthread_join(group->thread, NULL);
+        group->joined = true;
+        state->show_can_output = group->previous_can_output;
+        state->show_motor_input = group->previous_motor_input;
+        /* Do not claim disabled solely because a TX succeeded. Firmware AUX
+         * feedback remains the authority; power_off can retry conservatively. */
+    }
+}
+
+static void console_joint_destroy(flash_state *state)
+{
+    console_joint_stop(state);
+    console_joint_free(state->joint_group);
+    state->joint_group = NULL;
+}
+
+/* Caller holds group->lock, or no worker has been started yet. */
+static int console_joint_store_request(joint_group_control *group, size_t count,
+                                        const double *values, unsigned int duration_ms,
+                                        bool relative, const console_joint_cycle_request *cycle,
+                                        const console_joint_fourier_request *fourier,
+                                        joint_fourier_profile *profile)
+{
+    size_t member = group->count;
+
+    if (cycle != NULL) {
+        for (size_t i = 0u; i < group->count; i++) {
+            if (group->members[i].motor.index == cycle->index) {
+                member = i;
+                break;
+            }
+        }
+        if (member == group->count) {
+            fprintf(stderr, "joint_cycle: index=%02u is not a member of group=%s\n",
+                    cycle->index, group->name);
+            return -1;
+        }
+    } else if (fourier == NULL && (count != group->count || values == NULL)) {
+        fprintf(stderr, "joint_move: group %s requires %zu values, got %zu\n",
+                group->name, group->count, count);
+        return -1;
+    }
+    group->request_cycling = cycle != NULL;
+    group->request_fourier = fourier != NULL;
+    joint_fourier_profile_free(&group->request_profile);
+    if (fourier != NULL) {
+        group->request_profile = *profile;
+        memset(profile, 0, sizeof(*profile));
+        group->request_period_s = fourier->period_ms / 1000.0;
+        group->request_repetitions = fourier->repetitions;
+    }
+    if (cycle != NULL) {
+        group->request_cycle_member = member;
+        group->request_cycle_first = cycle->first;
+        group->request_cycle_second = cycle->second;
+    } else if (fourier == NULL) {
+        memcpy(group->request, values, count * sizeof(*values));
+    }
+    group->requested_duration_ms = duration_ms;
+    group->relative = relative;
+    group->pending = true;
+    return 0;
+}
+
+/* Read files before taking the worker's mutex; disk IO must not stall holding. */
+static int console_joint_read_fourier(const joint_group_control *group,
+                                      const console_joint_fourier_request *request,
+                                      joint_fourier_profile *profile)
+{
+    unsigned int *indices;
+    char error[256];
+    int ret;
+
+    if (request == NULL) return 0;
+    indices = calloc(group->count, sizeof(*indices));
+    if (indices == NULL) return -1;
+    for (size_t i = 0u; i < group->count; i++) indices[i] = group->members[i].motor.index;
+    ret = joint_fourier_profile_load(request->path, group->count, indices, profile, error, sizeof(error));
+    free(indices);
+    if (ret != 0) fprintf(stderr, "joint_fourier: %s\n", error);
+    return ret;
+}
+
+static int console_joint_submit_extended(flash_state *state, const char *config_path,
+                                         const char *name, size_t count, const double *values,
+                                         unsigned int duration_ms, bool relative,
+                                         const console_joint_cycle_request *cycle,
+                                         const console_joint_fourier_request *fourier)
+{
+    joint_group_control *group = state->joint_group;
+    joint_fourier_profile profile = {0};
+    int error;
+
+    if ((cycle == NULL && fourier == NULL && (count == 0u || values == NULL)) ||
+        (cycle != NULL && fourier != NULL) || duration_ms == 0u ||
+        duration_ms > CONSOLE_CONTROL_MAX_DURATION_MS) {
+        return -1;
+    }
+    if (fourier != NULL && (fourier->path == NULL || fourier->period_ms == 0u ||
+                           fourier->period_ms > CONSOLE_CONTROL_MAX_DURATION_MS)) return -1;
+    if (cycle != NULL && (!isfinite(cycle->first) || !isfinite(cycle->second) ||
+                          cycle->first == cycle->second)) {
+        return -1;
+    }
+    for (size_t i = 0u; cycle == NULL && fourier == NULL && i < count; i++) {
+        if (!isfinite(values[i])) {
+            return -1;
+        }
+    }
+    if (console_joint_active(state)) {
+        if (console_joint_read_fourier(group, fourier, &profile) != 0) return -1;
+        pthread_mutex_lock(&group->lock);
+        if (group->phase != JOINT_GROUP_HOLDING || group->pending ||
+            strcmp(group->name, name) != 0) {
+            pthread_mutex_unlock(&group->lock);
+            joint_fourier_profile_free(&profile);
+            fprintf(stderr, "joint_move: busy; wait for holding or use joint_stop\n");
+            return -1;
+        }
+        int ret = console_joint_store_request(group, count, values, duration_ms, relative,
+                                               cycle, fourier, &profile);
+        pthread_mutex_unlock(&group->lock);
+        joint_fourier_profile_free(&profile);
+        return ret;
+    }
+    console_joint_destroy(state);
+    group = console_joint_load_group(state, config_path, name);
+    if (group == NULL) {
+        return -1;
+    }
+    char rt_error[192];
+    if (console_rt_config_read(&group->rt_config, rt_error, sizeof rt_error) != 0) {
+        fprintf(stderr, "joint_move: %s\n", rt_error);
+        console_joint_free(group);
+        return -1;
+    }
+    if (console_joint_read_fourier(group, fourier, &profile) != 0 ||
+        console_joint_store_request(group, count, values, duration_ms, relative,
+                                      cycle, fourier, &profile) != 0) {
+        joint_fourier_profile_free(&profile);
+        console_joint_free(group);
+        return -1;
+    }
+    if (console_require_power(state) != 0) {
+        console_joint_free(group);
+        return -1;
+    }
+    for (size_t i = 0u; i < group->count; i++) {
+        joint_group_member *joint = &group->members[i];
+        motor_runtime *runtime = &state->motors[joint->slot];
+
+        if (!runtime->online || !runtime->enabled) {
+            fprintf(stderr, "joint_move: index=%02u must be online and enabled\n", joint->motor.index);
+            console_joint_free(group);
+            return -1;
+        }
+        joint->aux_enabled = runtime->mit_aux_enabled;
+        /* A limited last reported torque reduces the bootstrap discontinuity;
+         * it is never used as the position origin or accepted as fresh data. */
+        if (mit_reply_identifier_matches(runtime->last_reply.motor_id, joint->motor.id) &&
+            isfinite(runtime->last_reply.torque)) {
+            joint->torque = fminf(fmaxf(runtime->last_reply.torque, -joint->control.max_torque),
+                                  joint->control.max_torque);
+        }
+        joint->integral = joint->torque;
+    }
+    group->phase = JOINT_GROUP_ACQUIRING;
+    group->active = true;
+    group->previous_can_output = state->show_can_output;
+    group->previous_motor_input = state->show_motor_input;
+    state->show_can_output = false;
+    state->show_motor_input = false;
+    state->joint_group = group;
+    if (console_rt_prepare_process(&group->rt_config, rt_error, sizeof rt_error) != 0) {
+        fprintf(stderr, "joint_move: RT preparation failed: %s\n", rt_error);
+        state->show_can_output = group->previous_can_output;
+        state->show_motor_input = group->previous_motor_input;
+        state->joint_group = NULL;
+        console_joint_free(group);
+        return -1;
+    }
+    error = pthread_create(&group->thread, NULL, console_joint_worker, group);
+    if (error != 0) {
+        state->show_can_output = group->previous_can_output;
+        state->show_motor_input = group->previous_motor_input;
+        state->joint_group = NULL;
+        console_joint_free(group);
+        fprintf(stderr, "joint_move: pthread_create: %s\n", strerror(error));
+        return -1;
+    }
+    pthread_mutex_lock(&group->lock);
+    while (!group->startup_done) pthread_cond_wait(&group->startup_cond, &group->lock);
+    int startup_result = group->startup_result;
+    pthread_mutex_unlock(&group->lock);
+    if (startup_result != 0) {
+        console_joint_stop(state);
+        fprintf(stderr, "joint_move: RT setup failed; no group control frames sent: %s\n",
+                group->startup_error);
+        return -1;
+    }
+    console_rt_print_status(&group->rt_status);
+    if (fourier != NULL) {
+        printf("joint_fourier: group=%s count=%zu period_ms=%u ramp_ms=%u repetitions=%u; "
+               "0 repetitions means continuous; finite run ramps out then holds\n",
+               name, group->count, fourier->period_ms, duration_ms, fourier->repetitions);
+    } else if (cycle != NULL) {
+        printf("joint_cycle: group=%s count=%zu index=%02u first=%g second=%g leg_ms=%u; "
+               "approach first, then repeat until joint_stop\n",
+               name, group->count, cycle->index, cycle->first, cycle->second, duration_ms);
+    } else {
+        printf("joint_move: group=%s count=%zu duration_ms=%u acquiring fresh feedback; holds after arrival\n",
+               name, group->count, duration_ms);
+    }
+    return 0;
+}
+
+/* Existing point/cycle API remains available to callers unchanged. */
+static int console_joint_submit_request(flash_state *state, const char *config_path,
+                                         const char *name, size_t count, const double *values,
+                                         unsigned int duration_ms, bool relative,
+                                         const console_joint_cycle_request *cycle)
+{
+    return console_joint_submit_extended(state, config_path, name, count, values,
+                                           duration_ms, relative, cycle, NULL);
+}
+
+/* Preserve the point-to-point API for relative requests and absolute IK targets. */
+static int console_joint_submit(flash_state *state, const char *config_path,
+                                 const char *name, size_t count, const double *values,
+                                 unsigned int duration_ms, bool relative)
+{
+    return console_joint_submit_request(state, config_path, name, count, values,
+                                         duration_ms, relative, NULL);
+}
+
+static void console_joint_status(const flash_state *state)
+{
+    joint_group_control *group = state->joint_group;
+    joint_group_status *snapshot;
+    joint_group_phase phase;
+    uint64_t cycles;
+    uint64_t overruns;
+    console_rt_thread_status rt_status;
+    console_rt_timing timing, timing_max;
+    bool cycling;
+    joint_cycle_sample_info cycle_info;
+    unsigned int cycle_index;
+    double cycle_first, cycle_second, cycle_leg_s;
+    bool fourier_active;
+    size_t harmonics;
+    double period_s, ramp_s;
+    uint64_t repetitions;
+    joint_fourier_sample_info fourier_info;
+    char reason[96];
+    uint64_t now = monotonic_time_us();
+
+    if (group == NULL) {
+        printf("joint_status: idle\n");
+        return;
+    }
+    snapshot = calloc(group->count, sizeof(*snapshot));
+    if (snapshot == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&group->lock);
+    memcpy(snapshot, group->status, group->count * sizeof(*snapshot));
+    phase = group->phase;
+    cycles = group->cycles;
+    overruns = group->overruns;
+    rt_status = group->rt_status;
+    timing = group->timing;
+    timing_max = group->timing_max;
+    cycling = group->cycling;
+    cycle_info = group->cycle_info;
+    cycle_index = cycling ? group->members[group->cycle.member].motor.index : 0u;
+    cycle_first = group->cycle.first;
+    cycle_second = group->cycle.second;
+    cycle_leg_s = group->cycle.leg_s;
+    fourier_active = group->fourier_active;
+    harmonics = group->fourier.harmonics;
+    period_s = group->fourier.period_s;
+    ramp_s = group->fourier.ramp_s;
+    repetitions = group->fourier.repetitions;
+    fourier_info = group->fourier_info;
+    snprintf(reason, sizeof(reason), "%s", group->reason);
+    pthread_mutex_unlock(&group->lock);
+    printf("joint_status: group=%s count=%zu phase=%s\n"
+           "  cycles=%llu overruns=%llu reason=%s\n",
+           group->name, group->count, console_joint_phase_name(phase),
+           (unsigned long long)cycles, (unsigned long long)overruns,
+           reason[0] != '\0' ? reason : "--");
+    console_rt_print_status(&rt_status);
+    printf("  timing_us: wake_late=%llu compute=%llu send=%llu\n"
+           "  timing_max_us: wake_late=%llu compute=%llu send=%llu\n",
+           (unsigned long long)timing.wake_late_us, (unsigned long long)timing.compute_us,
+           (unsigned long long)timing.send_us, (unsigned long long)timing_max.wake_late_us,
+           (unsigned long long)timing_max.compute_us, (unsigned long long)timing_max.send_us);
+    if (cycling) {
+        const char *stage = cycle_info.stage == JOINT_CYCLE_APPROACH ? "approach_first" :
+                            (cycle_info.stage == JOINT_CYCLE_TO_SECOND ? "to_second" : "to_first");
+        printf("joint_cycle: index=%02u first=%g second=%g leg_s=%g stage=%s completed_cycles=%llu\n",
+               cycle_index, cycle_first, cycle_second, cycle_leg_s, stage,
+               (unsigned long long)cycle_info.completed_cycles);
+    }
+    if (fourier_active) {
+        const char *stages[] = {"ramp_in", "periodic", "ramp_out", "holding"};
+        printf("joint_fourier: harmonics=%zu period_s=%g ramp_s=%g\n"
+               "  stage=%s phase_s=%.3f completed_periods=%llu repetitions=%llu\n",
+               harmonics, period_s, ramp_s, stages[fourier_info.stage], fourier_info.phase_s,
+               (unsigned long long)fourier_info.completed_periods, (unsigned long long)repetitions);
+    }
+    printf("\n  Position [rad]\n");
+    printf("%-6s %13s %13s %13s %13s\n", "index", "qA_rad", "qB_rad", "target_rad", "pos_rad");
+    for (size_t i = 0u; i < group->count; i++) {
+        joint_group_status *s = &snapshot[i];
+        printf("%02u     %13.6f %13.6f %13.6f %13.6f\n",
+               group->members[i].motor.index, s->start_position, s->goal_position,
+               s->target, s->reply.position);
+    }
+    printf("\n  Velocity [rad/s] and acceleration [rad/s^2]\n");
+    printf("%-6s %16s %16s %16s %16s\n", "index", "trajectory_vel", "trajectory_acc", "target_vel", "vel_rad_s");
+    for (size_t i = 0u; i < group->count; i++) {
+        joint_group_status *s = &snapshot[i];
+        printf("%02u     %16.6f %16.6f %16.6f %16.6f\n",
+               group->members[i].motor.index, s->trajectory_velocity, s->trajectory_acceleration,
+               s->target_velocity, s->reply.velocity);
+    }
+    printf("\n  Torque [Nm], tracking error [rad] and feedback age [ms]\n");
+    printf("%-6s %12s %12s %12s %12s %11s\n", "index", "torque_cmd", "torque_nm", "rms_error", "max_error", "age_ms");
+    for (size_t i = 0u; i < group->count; i++) {
+        joint_group_status *s = &snapshot[i];
+        printf("%02u     %12.6f %12.6f %12.6f %12.6f %11.3f\n",
+               group->members[i].motor.index, s->torque, s->reply.torque,
+               s->rms_error, s->max_error,
+               s->feedback_us != 0u && now >= s->feedback_us ? (now - s->feedback_us) / 1000.0 : -1.0);
+    }
+    free(snapshot);
+}
+
+static int console_joint_config_path(const flash_state *state, char path[PATH_LEN])
+{
+    char *slash;
+
+    snprintf(path, PATH_LEN, "%s", state->config_path);
+    slash = strrchr(path, '/');
+    if (slash != NULL) {
+        *++slash = '\0';
+    } else {
+        path[0] = '\0';
+    }
+    if (strlen(path) + strlen("joint_groups.csv") >= PATH_LEN) {
+        return -1;
+    }
+    strcat(path, "joint_groups.csv");
+    return 0;
+}
+
+static int console_joint_cycle_command(flash_state *state, int argc, char **argv)
+{
+    char config_path[PATH_LEN];
+    console_joint_cycle_request request;
+    unsigned int duration_ms;
+    int ret;
+
+    if (argc != 6 || console_parse_index_arg(argv[2], &request.index) != 0 ||
+        console_joint_number(argv[3], &request.first) != 0 ||
+        console_joint_number(argv[4], &request.second) != 0 ||
+        parse_uint_arg(argv[5], &duration_ms) != 0 ||
+        duration_ms == 0u || duration_ms > CONSOLE_CONTROL_MAX_DURATION_MS ||
+        request.first == request.second ||
+        console_joint_config_path(state, config_path) != 0) {
+        printf("usage: joint_cycle <group> <index00> <first_rad> <second_rad> <leg_ms>\n");
+        return -1;
+    }
+    ret = console_joint_submit_request(state, config_path, argv[1], 0u, NULL,
+                                        duration_ms, false, &request);
+    if (ret != 0) {
+        printf("usage: joint_cycle <group> <index00> <first_rad> <second_rad> <leg_ms>\n");
+    }
+    return ret;
+}
+
+static int console_joint_fourier_command(flash_state *state, int argc, char **argv)
+{
+    char config_path[PATH_LEN];
+    console_joint_fourier_request request;
+    unsigned int ramp_ms;
+    int ret;
+
+    if (argc != 6 || parse_uint_arg(argv[2], &request.period_ms) != 0 ||
+        parse_uint_arg(argv[3], &ramp_ms) != 0 ||
+        parse_uint_arg(argv[4], &request.repetitions) != 0 ||
+        request.period_ms == 0u || request.period_ms > CONSOLE_CONTROL_MAX_DURATION_MS ||
+        ramp_ms == 0u || ramp_ms > CONSOLE_CONTROL_MAX_DURATION_MS ||
+        console_joint_config_path(state, config_path) != 0) {
+        printf("usage: joint_fourier <group> <period_ms> <ramp_ms> <repetitions> <csv_path>\n");
+        return -1;
+    }
+    request.path = argv[5];
+    ret = console_joint_submit_extended(state, config_path, argv[1], 0u, NULL,
+                                          ramp_ms, false, NULL, &request);
+    if (ret != 0) {
+        printf("usage: joint_fourier <group> <period_ms> <ramp_ms> <repetitions> <csv_path>\n");
+    }
+    return ret;
+}
+
+static int console_joint_move_command(flash_state *state, int argc, char **argv)
+{
+    char config_path[PATH_LEN];
+    unsigned int duration_ms;
+    double *delta;
+    size_t count;
+    int ret;
+
+    if (argc < 4 || parse_uint_arg(argv[2], &duration_ms) != 0 ||
+        duration_ms == 0u || duration_ms > CONSOLE_CONTROL_MAX_DURATION_MS) {
+        printf("usage: joint_move <group> <duration_ms> <delta_rad...>\n");
+        return -1;
+    }
+    count = (size_t)argc - 3u;
+    delta = calloc(count, sizeof(*delta));
+    if (delta == NULL) {
+        return -1;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        if (console_joint_number(argv[i + 3u], &delta[i]) != 0) {
+            printf("usage: joint_move <group> <duration_ms> <delta_rad...>\n");
+            free(delta);
+            return -1;
+        }
+    }
+    if (console_joint_config_path(state, config_path) != 0) {
+        printf("usage: joint_move <group> <duration_ms> <delta_rad...>\n");
+        free(delta);
+        return -1;
+    }
+    ret = console_joint_submit(state, config_path, argv[1], count, delta, duration_ms, true);
+    free(delta);
+    if (ret != 0) {
+        printf("usage: joint_move <group> <duration_ms> <delta_rad...>\n");
+    }
+    return ret;
+}
+
+static int console_feedback_copy_config(const char *source, const char *base, const char *suffix)
+{
+    char destination[1024];
+    char buffer[4096];
+    size_t count;
+    if (snprintf(destination, sizeof(destination), "%s.%s", base, suffix) >= (int)sizeof(destination)) return -1;
+    FILE *input = fopen(source, "rb");
+    if (!input) return -1;
+    FILE *output = fopen(destination, "wx");
+    if (!output) { fclose(input); return -1; }
+    int result = 0;
+    while ((count = fread(buffer, 1, sizeof(buffer), input)) != 0) {
+        if (fwrite(buffer, 1, count, output) != count) { result = -1; break; }
+    }
+    if (ferror(input)) result = -1;
+    fclose(input);
+    if (fclose(output) != 0) result = -1;
+    return result;
+}
+
+static int console_joint_feedback_start(flash_state *state, const char *name)
+{
+    char config_path[PATH_LEN];
+    char metadata_path[1024];
+    const char *path;
+    if (console_joint_config_path(state, config_path) != 0) return -1;
+    bool borrowed = console_joint_active(state);
+    if (borrowed && strcmp(state->joint_group->name, name)) {
+        fprintf(stderr, "feedback_start: running group is %s\n", state->joint_group->name);
+        return -1;
+    }
+    joint_group_control *group = borrowed ? state->joint_group : console_joint_load_group(state, config_path, name);
+    if (!group) return -1;
+    unsigned int *indices = calloc(group->count, sizeof(*indices));
+    if (!indices) { if (!borrowed) console_joint_free(group); return -1; }
+    for (size_t i = 0; i < group->count; i++) indices[i] = group->members[i].motor.index;
+    int result = joint_feedback_csv_start(FEEDBACK_CSV_DIRECTORY, name, group->count, indices, &path);
+    free(indices);
+    if (result != 0) {
+        fprintf(stderr, "feedback_start: %s\n", strerror(errno));
+        if (!borrowed) console_joint_free(group);
+        return -1;
+    }
+    snprintf(metadata_path, sizeof(metadata_path), "%s.meta.txt", path);
+    FILE *metadata = fopen(metadata_path, "wx");
+    if (!metadata) {
+        joint_feedback_result stopped;
+        joint_feedback_csv_stop(&stopped);
+        if (!borrowed) console_joint_free(group);
+        return -1;
+    }
+    fprintf(metadata, "schema=joint_feedback_v1\ngroup=%s\ncount=%zu\ncontrol_period_us=%u\n"
+            "timestamp=host_CLOCK_MONOTONIC_feedback_receive_us\n"
+            "control_us=host_reference_evaluation_time_us\n"
+            "coordinates=raw_motor_feedback_output_shaft_rad\n"
+            "actual_acceleration=offline_only\n"
+            "sampling=one_complete_group_snapshot_per_successful_control_cycle\n"
+            "reused_feedback=retain_timestamp_and_feedback_fresh_flag\n"
+            "units=rad,rad/s,Nm,microseconds\n"
+            "payload=unspecified\n",
+            name, group->count, CONSOLE_CONTROL_PERIOD_US);
+    fprintf(metadata, "order,index,bus,id,type,name,position_kp,position_kd,velocity_kp,velocity_ki,torque_limit,velocity_limit\n");
+    for (size_t i = 0; i < group->count; i++) {
+        joint_group_member *member = &group->members[i];
+        motor_control_gains *gains = &member->control.gains;
+        fprintf(metadata, "%zu,%u,%u,%u,%s,%s,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n", i,
+                member->motor.index, member->motor.bus, member->motor.id,
+                member->motor.type, member->motor.name, gains->position_kp, gains->position_kd,
+                gains->velocity_kp, gains->velocity_ki, member->control.max_torque, member->control.max_velocity);
+    }
+    result = ferror(metadata) ? -1 : 0;
+    if (fclose(metadata) != 0) result = -1;
+    if (console_feedback_copy_config(state->config_path, path, "motor_console.yaml") != 0 ||
+        console_feedback_copy_config(config_path, path, "joint_groups.csv") != 0) result = -1;
+    if (result != 0) {
+        joint_feedback_result stopped;
+        joint_feedback_csv_stop(&stopped);
+        fprintf(stderr, "feedback_start: could not save complete recording metadata\n");
+    } else {
+        printf("feedback_start: group=%s count=%zu file=%s; records during matching joint-group control\n",
+               name, group->count, path);
+    }
+    if (!borrowed) console_joint_free(group);
+    return result;
+}

@@ -4,3 +4,5 @@ build
 
 !.gitignore
 /feedback/*.csv
+
+tools/__pycache__/

@@ -1,0 +1,9 @@
+# Captured on elf3-46: enable replies, CANFD flags=0x05.
+# index,bus,can_id,payload_hex
+15,3,0x011,117fd47ff7ff4c4d
+16,3,0x012,1280917ff7ff4c4c
+17,3,0x013,1370217ff7ff4e4c
+18,3,0x014,1490047ff7ff4b4b
+19,3,0x015,1581ba7ff7ff4e4c
+20,3,0x016,1677917ff7ff4d4c
+21,3,0x017,1780037ff7ff4e4b

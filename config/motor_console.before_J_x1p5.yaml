@@ -1,0 +1,253 @@
+# =============================================================================
+# motor_console 终端配置
+# =============================================================================
+# 本文件只放终端运行参数、电机状态识别和 MIT 型号参数。
+# 电机 index/bus/id/version 拓扑放在 config/flash_plan_default.yaml。
+
+# -----------------------------------------------------------------------------
+# motor_console 运行参数
+# -----------------------------------------------------------------------------
+# 可选远程固件下载站。留空时只使用本地 firmware_dir。
+# firmware_sync_on_start 暂时关闭网页同步；需要恢复时改为 on。
+# 程序启动时会尝试从下载站拉取默认烧录计划所需固件到 firmware_cache_dir。
+# 全部拉取成功：本次运行烧录优先使用 firmware_cache_dir；任意失败：回退 firmware_dir。
+firmware_sync_on_start: off
+firmware_base_url: ""
+firmware_cache_dir: firmware_cache
+
+# 全部电机回零时，KP 从 0 缓慢增加到目标 KP，KD 保持目标 KD。
+# 默认使用 home_kp/home_kd；如果 home_kp_list/home_kd_list 中存在对应 index，
+# stand_up 会优先使用数组值。数组顺序与电机 index 一一对应，从 00 开始。
+home_kp: 20.0
+home_kd: 1.0
+home_kp_list: [500, 500, 300, 300, 100, 100, 300, 50, 50, 300, 100, 100, 300, 50, 50, 100, 80, 80, 100, 20, 20, 20, 100, 80, 80, 100, 20, 20, 20]
+home_kd_list: [3, 3, 3, 2.5, 2, 2, 2.5, 2, 2, 2.5, 2, 2, 2.5, 2, 2, 2.5, 2, 2, 2.5, 1, 1, 1, 2.5, 2, 2, 2.5, 1, 1, 1]
+home_soft_start_ms: 2000
+
+# 上电后的电机扫描及软启动等待时间。
+scan_timeout_ms: 1000
+power_on_wait_ms: 2000
+
+# 上电后只向已确认在线电机发送零 MIT 帧，用成功 ACK 让 CAN TX error 逐步恢复。
+# 如果上下电后仍残留少量 can[x] tx error cnt，可适当增大 can_warmup_count。
+can_warmup_count: 260
+can_warmup_period_ms: 10
+
+# 电机输出状态识别。后续如果固件输出变化，只改这里即可。
+# state_code_prefix 用于从类似 "STATE : 02 MOTOR" 的输出中提取状态码。
+# state_patterns 用于按文本关键字识别状态，按顺序匹配，后面的规则可以覆盖前面的规则。
+# state_codes 同时用于文本输出中的 STATE 行，以及 MIT aux=0x7 的 FSM 状态码。
+state_code_prefix: "STATE :"
+
+state_patterns:
+  - label: boot
+    pattern: boot...
+  - label: boot
+    pattern: no useful app
+  - label: motor
+    pattern: "========== BOOT INFO =========="
+  - label: motor
+    pattern: "APP   :"
+  - label: motor
+    pattern: READY
+  - label: boot_menu
+    pattern: "Boot menu:"
+  - label: boot_menu
+    pattern: "u - Update firmware"
+  - label: boot_menu
+    pattern: "a - Jump to the app"
+  - label: motor_menu
+    pattern: "Motor main menu:"
+  - label: motor_menu
+    pattern: "Menu:"
+
+state_codes:
+  - code: 0
+    label: startup
+  - code: 1
+    label: motor_menu
+  - code: 2
+    label: enable
+  - code: 3
+    label: calib
+  - code: 4
+    label: ktm
+  - code: 5
+    label: enco
+  - code: 6
+    label: ktm_auto
+  - code: 7
+    label: setup
+  - code: 8
+    label: error
+  - code: 9
+    label: openloop
+  - code: 10
+    label: sls
+
+# MIT 控制帧使用 CAN-FD；实时打印并解析收到的 CAN 帧。
+mit_canfd: on
+live_output: on
+
+# 终端默认语言：默认中文；zh=中文，en=英文；运行时可用 language 命令切换。
+language: zh
+
+# -----------------------------------------------------------------------------
+# MIT 协议默认参数范围
+# -----------------------------------------------------------------------------
+# p_des/v_des/Kp 对当前 50/50L/70/85 型号通用；Kd/t_ff 按型号覆盖。
+# 如果某个电机型号没有写在 motor_types 中，会回退使用这里的默认范围。
+mit_p_min: -12.5
+mit_p_max: 12.5
+mit_v_min: -45.0
+mit_v_max: 45.0
+mit_t_min: -40.0
+mit_t_max: 40.0
+mit_kp_max: 500.0
+mit_kd_max: 5.0
+
+# -----------------------------------------------------------------------------
+# 电机型号配置
+# 每个型号独立配置：
+#   firmware    : 识别不到具体固件主版本时使用的默认固件
+#   firmware_v0 : 已识别当前电机为 0.x 程序/配置版本时使用的固件
+#   firmware_v1 : 已识别当前电机为 1.x 程序/配置版本时使用的固件
+#   mit_*     : 该型号的 MIT 打包/解包范围
+#   control_inertia: 输出轴等效转动惯量 (kg·m²)，夹爪用 N/(mm/s²) 的等效惯性
+#   control_viscous_friction: 输出轴粘滞摩擦系数 B (N·m·s/rad)，夹爪用 N/(mm/s)
+#   速度 PI: Kp = 2 * J * xi * wn - B, Ki = J * wn^2，wn 单位为 rad/s。
+#   B 须 >= 0 且计算后的 Kp 须 > 0；旧配置未填写 B 时默认为 0。
+#   control_pos_time_constant_s 和 control_pos_kp 决定位置 Kd = tau * Kp - 1。
+#   两种闭环模式共用 control_max_torque。
+#   control_max_vel 仅限制位置外环输出；关节用 rad/s、N·m，夹爪用 mm/s、N
+#
+# 目前主要使用 50、50L、70、85 四个型号，另提供 50_hand 夹爪型号：
+#   50/50L/70 的 Kd 范围 [0,5]
+#   85 的 Kd 范围 [0,20]
+#   50/50L 的 t_ff 范围 [-40,40]
+#   70 的 t_ff 范围 [-80,80]
+#   85 的 t_ff 范围 [-160,160]
+#   50_hand 使用 USE_ENC2=0 的物理量通信：位置 [0,90] mm、速度 [-641,641] mm/s、力矩 [-16,16] N
+#   50L_hand 使用 USE_ENC2=0 的物理量通信：位置 [0,90] mm、速度 [-641,641] mm/s、力矩 [-24,24] N
+# -----------------------------------------------------------------------------
+motor_types:
+  - type: "50"
+    firmware: bxi_motor_50.bin
+    firmware_v0: bxi_motor_50_v0.1.2.bin
+    firmware_v1: bxi_motor_50_v1.1.2_new.bin
+    mit_p_min: -12.5
+    mit_p_max: 12.5
+    mit_v_min: -45.0
+    mit_v_max: 45.0
+    mit_t_min: -40.0
+    mit_t_max: 40.0
+    mit_kp_max: 500.0
+    mit_kd_max: 5.0
+    control_inertia: 0.00848396
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 15.0
+  - type: "50_hand"
+    firmware: bxi_motor_50_hand.bin
+    firmware_v0: bxi_motor_50_hand.bin
+    firmware_v1: bxi_motor_50_hand.bin
+    mit_p_min: 0.0
+    mit_p_max: 90.0
+    mit_v_min: -641.0
+    mit_v_max: 641.0
+    mit_t_min: -16.0
+    mit_t_max: 16.0
+    mit_kp_max: 500.0
+    mit_kd_max: 5.0
+    control_inertia: 0.00424198
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 15.0
+  - type: "50L_hand"
+    firmware: bxi_motor_50L_hand.bin
+    firmware_v0: bxi_motor_50L_hand.bin
+    firmware_v1: bxi_motor_50L_hand.bin
+    mit_p_min: 0.0
+    mit_p_max: 90.0
+    mit_v_min: -641.0
+    mit_v_max: 641.0
+    mit_t_min: -24.0
+    mit_t_max: 24.0
+    mit_kp_max: 500.0
+    mit_kd_max: 5.0
+    control_inertia: 0.00524292
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 15.0
+  - type: "50L"
+    firmware: bxi_motor_50L.bin
+    firmware_v0: bxi_motor_50L_v0.1.2.bin
+    firmware_v1: bxi_motor_50L_v1.1.2_new.bin
+    mit_p_min: -12.5
+    mit_p_max: 12.5
+    mit_v_min: -45.0
+    mit_v_max: 45.0
+    mit_t_min: -40.0
+    mit_t_max: 40.0
+    mit_kp_max: 500.0
+    mit_kd_max: 5.0
+    control_inertia: 0.00524292
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 15.0
+  - type: "70"
+    firmware: bxi_motor_70.bin
+    firmware_v0: bxi_motor_70_v0.1.2.bin
+    firmware_v1: bxi_motor_70_v1.1.2_new.bin
+    mit_p_min: -12.5
+    mit_p_max: 12.5
+    mit_v_min: -45.0
+    mit_v_max: 45.0
+    mit_t_min: -80.0
+    mit_t_max: 80.0
+    mit_kp_max: 500.0
+    mit_kd_max: 5.0
+    control_inertia: 0.03571126
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.720000000
+    control_pos_kp: 1.5
+    control_max_vel: 8.0
+    control_max_torque: 15.0
+  - type: "85"
+    firmware: bxi_motor_85.bin
+    firmware_v0: bxi_motor_85_v0.1.2.bin
+    firmware_v1: bxi_motor_85_v1.1.2_new.bin
+    mit_p_min: -12.5
+    mit_p_max: 12.5
+    mit_v_min: -45.0
+    mit_v_max: 45.0
+    mit_t_min: -160.0
+    mit_t_max: 160.0
+    mit_kp_max: 500.0
+    mit_kd_max: 20.0
+    control_inertia: 0.044688
+    control_viscous_friction: 0.0
+    control_vel_damping_ratio: 2.0
+    control_vel_natural_freq_rad_s: 10.0
+    control_pos_time_constant_s: 0.830769231
+    control_pos_kp: 1.3
+    control_max_vel: 8.0
+    control_max_torque: 150.0

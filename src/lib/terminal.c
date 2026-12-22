@@ -52,9 +52,18 @@ static int console_feedback_start(flash_state *state, int argc, char **argv)
     unsigned int index;
     size_t slot;
 
-    if (argc != 2 || console_parse_index_arg(argv[1], &index) != 0) {
-        printf("%s: feedback_start <index00>\n", console_text(state, "用法", "usage"));
+    if (argc != 2) {
+        printf("%s: feedback_start <index00|group>\n", console_text(state, "用法", "usage"));
         return -1;
+    }
+    if (feedback_csv_active() || joint_feedback_csv_active()) {
+        printf("feedback_start: recording already active; run feedback_stop first\n");
+        return -1;
+    }
+    if (console_parse_index_arg(argv[1], &index) != 0) {
+        int result = console_joint_feedback_start(state, argv[1]);
+        if (result != 0) printf("usage: feedback_start <index00|group>\n");
+        return result;
     }
     motor = console_motor_by_index(state, index, &slot);
     if (motor == NULL) {
@@ -77,6 +86,17 @@ static int console_feedback_start(flash_state *state, int argc, char **argv)
 
 static int console_feedback_stop(const flash_state *state, bool report_idle)
 {
+    joint_feedback_result group_result = {0};
+    int group_status = joint_feedback_csv_stop(&group_result);
+    if (group_status != 0) {
+        if (group_status < 0) {
+            fprintf(stderr, "feedback_stop: %s: %s\n", group_result.path, strerror(errno));
+            return -1;
+        }
+        printf("feedback_stop: saved=%s frames=%zu rows=%zu dropped_frames=%zu\n",
+               group_result.path, group_result.frames, group_result.rows, group_result.dropped_frames);
+        return 0;
+    }
     feedback_csv_result result = {0};
     int status = feedback_csv_stop(&result);
 
@@ -104,6 +124,44 @@ static int console_run_command(flash_state *state, int argc, char **argv)
         return 0;
     }
     cmd = argv[0];
+    /* Only the group worker consumes control feedback while it is running. */
+    if (state->joint_group != NULL && !console_joint_active(state)) {
+        console_joint_stop(state);
+    }
+    if (strcmp(cmd, "power_off") == 0 || strcmp(cmd, "mit_disable_all") == 0 ||
+        strcmp(cmd, "quit") == 0 || strcmp(cmd, "exit") == 0 ||
+        strcmp(cmd, "q") == 0 || strcmp(cmd, "qq") == 0) {
+        console_joint_stop(state);
+    }
+    if (console_joint_active(state) && strcmp(cmd, "joint_move") != 0 && strcmp(cmd, "joint_cycle") != 0 &&
+        strcmp(cmd, "joint_fourier") != 0 &&
+        strcmp(cmd, "joint_status") != 0 && strcmp(cmd, "joint_stop") != 0 &&
+        strcmp(cmd, "motor_list") != 0 && strcmp(cmd, "can_status") != 0 &&
+        strcmp(cmd, "help") != 0 && strcmp(cmd, "-h") != 0 && strcmp(cmd, "?") != 0 &&
+        strcmp(cmd, "feedback_start") != 0 && strcmp(cmd, "feedback_stop") != 0) {
+        printf("joint_move: active; use joint_status or joint_stop before another control command\n");
+        return -1;
+    }
+    if (strcmp(cmd, "joint_move") == 0) {
+        return console_joint_move_command(state, argc, argv);
+    }
+    if (strcmp(cmd, "joint_cycle") == 0) {
+        return console_joint_cycle_command(state, argc, argv);
+    }
+    if (strcmp(cmd, "joint_fourier") == 0) {
+        return console_joint_fourier_command(state, argc, argv);
+    }
+    if (strcmp(cmd, "joint_status") == 0 || strcmp(cmd, "joint_stop") == 0) {
+        if (argc != 1) {
+            printf("usage: %s\n", strcmp(cmd, "joint_status") == 0 ? "joint_status" : "joint_stop");
+            return -1;
+        }
+        if (strcmp(cmd, "joint_stop") == 0) {
+            console_joint_stop(state);
+        }
+        console_joint_status(state);
+        return 0;
+    }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "?") == 0) {
         if (argc > 2 || (argc == 2 && strcmp(argv[1], "all") != 0)) {
             printf("%s: %s [all]\n", console_text(state, "用法", "usage"), cmd);
@@ -260,7 +318,7 @@ static int console_run_command(flash_state *state, int argc, char **argv)
 static int console_terminal(flash_state *state)
 {
     char line[LINE_LEN];
-    char *argv[16];
+    char *argv[LINE_LEN / 2u];
 
     if (state->config.chinese_ui) {
         printf("统一电机终端已就绪，尚未执行上电、控制或烧录操作。\n");

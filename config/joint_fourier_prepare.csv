@@ -1,0 +1,7 @@
+# Open shoulder roll before starting the complete left-arm trajectory.
+# Only joint 16 moves to an absolute 0.5 rad; omitted members hold captured angles.
+# All Fourier amplitudes are zero: this is a smooth move followed by holding.
+# Command: joint_fourier left_arm 1000 10000 1 config/joint_fourier_prepare.csv
+# Wait for holding, then confirm joint 16 actual position is settled near 0.5 rad.
+index,offset_rad,a1_rad,b1_rad,a2_rad,b2_rad,a3_rad,b3_rad
+16,0.5,0,0,0,0,0,0

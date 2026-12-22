@@ -25,6 +25,7 @@
 #include "bxi_motor_comm.h"
 #include "bxi_pci_drv.h"
 #include "feedback_csv.h"
+#include "console_rt.h"
 
 #define DEFAULT_FIRMWARE_DIR "firmware"
 #define DEFAULT_FIRMWARE_MAP "config/motor_console.yaml"
@@ -283,6 +284,7 @@ typedef struct
     motor_map_config config;
     motor_runtime motors[MOTOR_MAP_MAX];
     motor_control_gains control_gains[MOTOR_MAP_MAX];
+    struct joint_group_control *joint_group;
     can_bus_stats can_stats[CANFD_DEVICE_NUM];
     bool config_loaded;
     bool motor_power_on;
@@ -508,11 +510,15 @@ static int rx_ring_pop(rx_ring *ring, uint8_t *byte, unsigned int timeout_ms)
     return ret;
 }
 
-static void frame_ring_init(frame_ring *ring)
+static int frame_ring_init(frame_ring *ring)
 {
+    int result;
     memset(ring, 0, sizeof(*ring));
-    pthread_mutex_init(&ring->lock, NULL);
-    pthread_cond_init(&ring->cond, NULL);
+    result = console_rt_mutex_init(&ring->lock);
+    if (result) return result;
+    result = pthread_cond_init(&ring->cond, NULL);
+    if (result) pthread_mutex_destroy(&ring->lock);
+    return result;
 }
 
 static void frame_ring_clear(frame_ring *ring)
@@ -588,15 +594,21 @@ static int is_reg_cmd_id(unsigned int can_id);
 /*
  * 判断一帧 CAN 是否是指定电机的 MIT 状态回复。
  *
- * 当前电机 MIT 通信约定：
+ * 支持的电机 MIT 通信约定：
  *   - 主机发送 MIT 控制帧到电机 ID：0x00X，例如 id=1 时发送 can_id=0x001。
  *   - 电机回复到 master_id：0x01X，例如 id=1 时回复 can_id=0x011。
- *   - 回复数据 byte0 也填 master_id，用于进一步确认这帧确实来自该电机。
+ *   - byte0 因固件不同可填 motor_id 或 master_id，两种都要与该电机精确对应。
  *
  * 这里会主动排除两类容易误判的帧：
  *   - 寄存器命令回复：can_id 也是 command<<4 | id，可能和 0x01X 形式接近。
  *   - boot/debug 文本回复：can_id 为 0x7fX，不属于 MIT 状态帧。
  */
+static bool mit_reply_identifier_matches(unsigned int reply_id, unsigned int motor_id)
+{
+    return motor_id > 0u && motor_id <= 0x0fu &&
+           (reply_id == motor_id || reply_id == (0x10u | motor_id));
+}
+
 static bool mit_reply_frame_matches(const rx_can_frame *frame, unsigned int motor_id)
 {
     /* 按电机 id 计算该电机的 MIT 回复 ID，也就是 master_id。 */
@@ -617,8 +629,11 @@ static bool mit_reply_frame_matches(const rx_can_frame *frame, unsigned int moto
      * 完整 CAN ID 和 payload 首字节精确匹配，不能再调用 is_reg_cmd_id()
      * 过滤，否则合法 MIT 回复会被误判为寄存器帧。
      */
-    /* 回复数据首字节是电机 ID（例如 id=1 为 0x01），不是 0x011。 */
-    return frame->can_id == master_id && frame->data[0] == (motor_id & 0xffu);
+    /* 46 号机原有固件会在 byte0 填 master_id（如 0x11）；另一批固件填
+     * motor_id（如 0x01）。仍要求完整 CAN ID 和首字节同时匹配，不能只
+     * 比较低四位，否则会把其他命令或其他电机的数据当作有效反馈。 */
+    return frame->can_id == master_id &&
+           mit_reply_identifier_matches(frame->data[0], motor_id);
 }
 
 static char boot_log_lines[MOTOR_MAP_MAX][LINE_LEN];

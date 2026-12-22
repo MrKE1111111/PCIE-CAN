@@ -235,3 +235,8 @@ keeps only `main.c`; feature files live under `src/lib/` and are included by
 - If boot entry fails, ensure motors are disabled and retry with `cycle`.
 - If firmware preflight fails, verify the `version` values in the flash plan,
   the `firmware/` files, and file permissions.
+
+
+## Joint-group motion
+
+The joint_move command follows a synchronized quintic trajectory and holds the target using the existing host controllers. See [configuration, commands and APIs](docs/joint_group_control.md).

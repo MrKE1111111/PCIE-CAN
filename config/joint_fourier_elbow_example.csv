@@ -1,0 +1,5 @@
+# Illustrative elbow coefficients only; not a hardware-tested motion profile.
+# qF = 0.5 - 0.18*cos(w*tau) - 0.02*cos(3*w*tau), range [0.3,0.7] rad.
+# Add one row per moving joint; omitted group members hold their captured angles.
+index,offset_rad,a1_rad,b1_rad,a2_rad,b2_rad,a3_rad,b3_rad
+18,0.5,0,-0.18,0,0,0,-0.02

@@ -6,6 +6,26 @@
 
 static void console_print_help(bool chinese, bool verbose)
 {
+    printf("  Startup: --check-rt validates control-thread settings without PCI/CAN or motor commands.\n");
+    if (chinese) {
+        printf("  多关节控制：joint_move <group> <duration_ms> <delta_rad...>\n");
+        printf("             joint_cycle <group> <index00> <first_rad> <second_rad> <leg_ms>\n");
+        printf("             joint_fourier <group> <period_ms> <ramp_ms> <repetitions> <csv_path>\n");
+        printf("             joint_status    joint_stop\n");
+    } else {
+        printf("  Joint groups: joint_move <group> <duration_ms> <delta_rad...>\n");
+        printf("                joint_cycle <group> <index00> <first_rad> <second_rad> <leg_ms>\n");
+        printf("                joint_fourier <group> <period_ms> <ramp_ms> <repetitions> <csv_path>\n");
+        printf("                joint_status    joint_stop\n");
+    }
+    if (verbose) {
+        printf("      Groups/order/limits: joint_groups.csv beside motor_console.yaml.\n");
+        printf("      Current feedback + deltas -> synchronized quintic; holds after arrival.\n");
+        printf("      joint_cycle uses absolute endpoints; approach first, then repeat each leg_ms until joint_stop.\n");
+        printf("      joint_fourier: absolute CSV offsets/coefficient angles; missing rows hold initial angles.\n");
+        printf("      repetitions=0 repeats until joint_stop; finite runs ramp out then hold qF(0).\n");
+        printf("      joint_stop sends zero torque and disable to selected joints; support the mechanism.\n");
+    }
     if (!verbose) {
         if (chinese) {
             printf("统一电机终端命令（详细说明：help all 或 -h all）：\n");
@@ -28,7 +48,7 @@ static void console_print_help(bool chinese, bool verbose)
             printf("             flash_all [plan.yaml] [cycle]\n");
             printf("             flash_debug <index00>|<bus0-6 id0-7> <version|firmware.bin> [cycle]\n\n");
             printf("  调试/退出： motor_dbg <index00>    can_dbg <index00> [wait_ms] [passive]\n");
-            printf("             feedback_start <index00>    feedback_stop\n");
+            printf("             feedback_start <index00|group>    feedback_stop\n");
             printf("             quit | exit | q | qq\n");
         } else {
             printf("Unified motor console commands (details: help all or -h all):\n");
@@ -50,7 +70,7 @@ static void console_print_help(bool chinese, bool verbose)
             printf("                flash_all [plan.yaml] [cycle]\n");
                 printf("                flash_debug <index00>|<bus0-6 id0-7> <version|firmware.bin> [cycle]\n\n");
             printf("  Debug/exit:   motor_dbg <index00>    can_dbg <index00> [wait_ms] [passive]\n");
-            printf("                feedback_start <index00>    feedback_stop\n");
+            printf("                feedback_start <index00|group>    feedback_stop\n");
             printf("                quit | exit | q | qq\n");
         }
         return;
@@ -121,8 +141,8 @@ static void console_print_help(bool chinese, bool verbose)
         printf("  can_status [reset]\n");
         printf("      显示各 Bus 的收发、发送失败、回复匹配、超时和估算丢包率；\n");
         printf("      reset 清零软件统计。公开驱动接口不提供硬件 TEC/REC。\n");
-        printf("  feedback_start <index00> | feedback_stop\n");
-        printf("      录制单台电机收到的 MIT 反馈到 feedback/，用于离线辨识。\n");
+        printf("  feedback_start <index00|group> | feedback_stop\n");
+        printf("      按 index 记录单电机反馈，按 group 记录整组控制快照到 feedback/。\n");
         printf("      feedback_stop 停止录制并打印 CSV 文件路径、保存帧数和丢弃帧数。\n");
         printf("  quit | exit | q | qq\n");
         printf("      退出终端；如果电机仍上电，会先自动执行 power_off。\n");
@@ -199,8 +219,8 @@ static void console_print_help(bool chinese, bool verbose)
     printf("  can_status [reset]\n");
     printf("      Show per-bus TX/RX, TX failures, expected replies and reply timeout rate.\n");
     printf("      These are software statistics; the public driver API exposes no TEC/REC.\n");
-    printf("  feedback_start <index00> | feedback_stop\n");
-    printf("      Record a motor's incoming MIT feedback to feedback/ for offline identification.\n");
+    printf("  feedback_start <index00|group> | feedback_stop\n");
+    printf("      Record incoming feedback by motor index, or control snapshots by group name.\n");
     printf("      feedback_stop closes the CSV and prints the file path and sample counts.\n");
     printf("  quit | exit | q | qq\n");
     printf("      Exit. If motor power is still on, power_off is run automatically first.\n");
