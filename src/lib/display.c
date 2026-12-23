@@ -33,7 +33,7 @@ static void console_print_help(bool chinese, bool verbose)
         printf("      joint_fourier: absolute CSV offsets/coefficient angles; missing rows hold initial angles.\n");
         printf("      repetitions=0 repeats until joint_stop; finite runs ramp out then hold qF(0).\n");
         printf("      joint_stop sends zero torque and disable to selected joints; support the mechanism.\n");
-        printf("      joint_scale_teach captures the scale centre from current feedback while joints may be disabled.\n");
+        printf("      joint_scale_teach: support and disable joints 15..21 first. Sends zero MIT frames, default lift 30 mm.\n");
         printf("      joint_scale_force has no timeout; use joint_scale_force_stop to retract and hold.\n");
     }
     if (!verbose) {

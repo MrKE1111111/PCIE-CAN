@@ -209,6 +209,7 @@ static int console_run_command(flash_state *state, int argc, char **argv)
             printf("%s: power_off\n", console_text(state, "用法", "usage"));
             return -1;
         }
+        g_scale_teach.valid = false;
         return console_power_off(state);
     } else if (strcmp(cmd, "motor_probe") == 0) {
         if (argc != 1) {

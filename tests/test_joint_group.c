@@ -12,6 +12,8 @@
 
 static flash_state *fake_state;
 static atomic_int drop_index = -1;
+static atomic_int old_reply_index = -1;
+static bool test_scale_frames;
 static atomic_int fail_index = -1;
 static atomic_int disabled_index = -1;
 /* 0: motor_id in byte0, 1: master_id, 2: mixed firmware in one group. */
@@ -49,6 +51,12 @@ int canfd_send_packet(canfd_packet *packets, unsigned int count)
         unsigned int p, v, t;
 
         CHECK(motor != NULL);
+        if (test_scale_frames) {
+            uint8_t zero[BXI_MOTOR_MIT_LEN];
+            CHECK(motor->index >= 15u && motor->index <= 21u);
+            bxi_motor_pack_mit(zero, limits_for_entry(fake_state, motor), 0, 0, 0, 0, 0);
+            CHECK(packet->frame.len == sizeof zero && !memcmp(packet->frame.data, zero, sizeof zero));
+        }
         for (size_t j = 0u; j < 7u; j++) {
             special &= packet->frame.data[j] == 0xffu;
         }
@@ -87,6 +95,8 @@ int canfd_send_packet(canfd_packet *packets, unsigned int count)
             frame.data[6] = 0x70u; /* FSM AUX, enable bit clear. */
         }
         frame.monotonic_us = monotonic_time_us();
+        if ((int)motor->index == atomic_load(&old_reply_index))
+            frame.monotonic_us -= 200000u;
         frame.time_us = time_us();
         frame_ring_push(&fake_state->frames, &frame);
     }
@@ -754,6 +764,53 @@ static void test_rt_rejection_sends_nothing(void)
     CHECK(unlink(path) == 0);
 }
 
+static void test_scale_teach(void)
+{
+    flash_state *state = fixture();
+    char *teach[] = {"joint_scale_teach", "left_arm", "10"};
+    char *approach[] = {"joint_scale_approach", "left_arm"};
+    test_scale_frames = true;
+    for (size_t i = 0; i < state->config.entry_count; i++) {
+        motor_runtime *r = &state->motors[i];
+        r->enabled = false;
+        r->last_reply_us = time_us() - 200000u;
+        r->last_reply.motor_id = state->config.entries[i].id;
+        r->last_reply.position = -0.2f;
+        r->mit_aux_enabled = false;
+    }
+    size_t last;
+    CHECK(console_motor_by_index(state, 21u, &last) != NULL);
+    state->motors[last].enabled = true;
+    CHECK(console_run_command(state, 3, teach) != 0);
+    for (size_t i = 0; i < MOTOR_MAP_MAX; ++i) CHECK(atomic_load(&tx_count[i]) == 0);
+    state->motors[last].enabled = false;
+    CHECK(console_run_command(state, 3, teach) == 0);
+    CHECK(g_scale_teach.valid && fabs(g_scale_teach.lift_m - 0.010) < 1e-12);
+    for (size_t i = 0; i < MOTOR_MAP_MAX; ++i) {
+        CHECK(atomic_load(&disable_count[i]) == 0);
+        CHECK(atomic_load(&tx_count[i]) == (i >= 15 && i <= 21));
+        if (i >= 15 && i <= 21) CHECK(fabs(g_scale_teach.q_contact[i] - 0.1) < 0.001);
+    }
+    CHECK(state->joint_group == NULL);
+    atomic_store(&drop_index, 15);
+    CHECK(console_run_command(state, 3, teach) != 0 && !g_scale_teach.valid);
+    CHECK(console_run_command(state, 2, approach) != 0);
+    atomic_store(&drop_index, -1);
+    atomic_store(&old_reply_index, 18);
+    CHECK(console_run_command(state, 3, teach) != 0 && !g_scale_teach.valid);
+    atomic_store(&old_reply_index, -1);
+    atomic_store(&fail_index, 17);
+    CHECK(console_run_command(state, 3, teach) != 0 && !g_scale_teach.valid);
+    atomic_store(&fail_index, -1);
+    state->motors[last].mit_aux_enabled = true;
+    atomic_store(&disabled_index, 21);
+    CHECK(console_run_command(state, 2, teach) == 0);
+    CHECK(fabs(g_scale_teach.lift_m - 0.030) < 1e-12);
+    g_scale_teach.valid = false;
+    test_scale_frames = false;
+    destroy_fixture(state);
+}
+
 int main(void)
 {
     const size_t counts[] = {1u, 3u, 7u, 11u};
@@ -763,6 +820,7 @@ int main(void)
     unsetenv("BXI_HW_CONTROL_RT_PRIO");
     unsetenv("BXI_HW_MLOCK");
 
+    test_scale_teach();
     test_reply_id_formats();
     test_captured_replies();
     test_preflight();

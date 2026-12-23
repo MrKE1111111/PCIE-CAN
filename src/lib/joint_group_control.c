@@ -14,7 +14,7 @@
 #endif
 
 #define ELF3_MODEL_JOINT_COUNT 29u
-#define SCALE_DEFAULT_LIFT_M 0.03
+#define SCALE_DEFAULT_LIFT_MM 30.0
 #define SCALE_CONTACT_DURATION_MS 1000u
 #define SCALE_MAX_FORCE_N 100.0
 
@@ -87,7 +87,6 @@ typedef struct
 } scale_teach_state;
 
 static scale_teach_state g_scale_teach;
-static arm_dynamics_t *g_scale_dynamics;
 static scale_submit_kind g_scale_submit = SCALE_SUBMIT_NONE;
 
 typedef struct
@@ -263,51 +262,6 @@ static const char *console_scale_urdf_path(void)
 {
     const char *path = getenv("BXI_PINOCCHIO_URDF");
     return path != NULL && path[0] != '\0' ? path : ELF3_URDF;
-}
-
-static int console_scale_ensure_dynamics(char *error, size_t error_size)
-{
-    if (g_scale_dynamics != NULL) return 0;
-    return arm_dynamics_create(&g_scale_dynamics, console_scale_urdf_path(),
-                               elf3_model_pinocchio_joints,
-                               ELF3_MODEL_JOINT_COUNT,
-                               elf3_left_arm_pinocchio_joints,
-                               error, error_size);
-}
-
-static int console_scale_read_model_q(flash_state *state,
-                                      double q_model[ELF3_MODEL_JOINT_COUNT],
-                                      char *error, size_t error_size)
-{
-    /* motor_runtime.last_reply_us is populated from frame.time_us, which uses
-     * the wall clock.  Compare it with the same clock instead of the control
-     * thread's monotonic clock. */
-    const uint64_t now = time_us();
-    for (size_t i = 0u; i < ELF3_MODEL_JOINT_COUNT; ++i) {
-        size_t slot = 0u;
-        const motor_map_entry *motor =
-            console_motor_by_index(state, (unsigned int)i, &slot);
-        const bool arm_joint = i >= 15u && i < 22u;
-        const uint64_t reply_us = motor == NULL ? 0u :
-                                  state->motors[slot].last_reply_us;
-        const bool position_valid = motor != NULL && reply_us != 0u &&
-                                    isfinite(state->motors[slot].last_reply.position);
-        const bool reply_fresh = position_valid && now >= reply_us &&
-                                 now - reply_us < CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US;
-        if (!position_valid || (arm_joint &&
-                                (!state->motors[slot].online || !reply_fresh))) {
-            snprintf(error, error_size,
-                     "feedback for controlled joint %02zu is missing or stale", i);
-            return -1;
-        }
-        if (!arm_joint && !reply_fresh) {
-            fprintf(stderr,
-                    "joint_scale_teach: using last known body joint %02zu position\n",
-                    i);
-        }
-        q_model[i] = state->motors[slot].last_reply.position;
-    }
-    return 0;
 }
 
 static const char *console_scale_phase_name(scale_phase phase)
@@ -532,7 +486,8 @@ static int console_joint_send(joint_group_control *group, size_t i, bool disable
 
 /* Consume the ring once for the entire group. Filtering it separately for
  * each motor would discard the other motors' replies. */
-static int console_joint_collect(joint_group_control *group, uint64_t first_us)
+static int console_joint_collect_frames(joint_group_control *group, uint64_t first_us,
+                                        const uint64_t *teach_sent_us)
 {
     rx_can_frame frame;
 
@@ -544,6 +499,7 @@ static int console_joint_collect(joint_group_control *group, uint64_t first_us)
             int ret;
 
             if (frame.bus != joint->motor.bus || frame.monotonic_us < first_us ||
+                (teach_sent_us && frame.monotonic_us < teach_sent_us[i]) ||
                 frame.monotonic_us <= joint->feedback_us ||
                 !mit_reply_frame_matches(&frame, joint->motor.id)) {
                 continue;
@@ -551,11 +507,14 @@ static int console_joint_collect(joint_group_control *group, uint64_t first_us)
             ret = joint->aux_enabled ?
                 bxi_motor_unpack_reply(frame.data, frame.len, &joint->wire_limits, &reply) :
                 bxi_motor_unpack_reply_legacy_ntc(frame.data, frame.len, &joint->wire_limits, &reply);
+            const bool has_enable = ret == 0 && reply.aux_valid &&
+                                    reply.aux_payload_valid && reply.aux_id == 0x7u;
+            const bool expect_enabled = teach_sent_us == NULL;
             if (ret != 0 || !isfinite(reply.position) || !isfinite(reply.velocity) ||
                 !isfinite(reply.torque) ||
-                (reply.aux_valid && reply.aux_payload_valid && reply.aux_id == 0x7u &&
-                 (reply.aux_payload & (1u << 4)) == 0u)) {
-                console_joint_reason(group, "invalid_or_disabled_feedback index=%02u",
+                (has_enable && ((reply.aux_payload & (1u << 4)) != 0u) != expect_enabled)) {
+                console_joint_reason(group, teach_sent_us ? "invalid_or_enabled_feedback index=%02u" :
+                                     "invalid_or_disabled_feedback index=%02u",
                          joint->motor.index);
                 return -1;
             }
@@ -565,6 +524,11 @@ static int console_joint_collect(joint_group_control *group, uint64_t first_us)
         }
     }
     return 0;
+}
+
+static int console_joint_collect(joint_group_control *group, uint64_t first_us)
+{
+    return console_joint_collect_frames(group, first_us, NULL);
 }
 
 static bool console_joint_fresh(const joint_group_control *group, uint64_t now)
@@ -1211,6 +1175,13 @@ static int console_joint_submit_extended(flash_state *state, const char *config_
             fprintf(stderr, "joint_scale_approach: no valid left-arm teaching data\n");
             return -1;
         }
+        for (size_t i = 0; i < group->count; ++i) {
+            if (group->members[i].motor.index != 15u + i) {
+                fprintf(stderr, "joint_scale_approach: expected left_arm order 15..21\n");
+                console_joint_free(group);
+                return -1;
+            }
+        }
         group->scale_enabled = true;
         group->scale_phase = SCALE_PHASE_APPROACH;
         memcpy(group->scale_contact, g_scale_teach.q_contact + 15u,
@@ -1548,65 +1519,158 @@ static int console_joint_move_command(flash_state *state, int argc, char **argv)
     return ret;
 }
 
-static int console_joint_scale_teach_command(flash_state *state, int argc,
-                                             char **argv)
+/* Teach is a single acquisition, never a position/force control stream.
+ * An ordinary MIT frame with zero gains/torque can remove active support.
+ * Preflight the complete arm before sending the first packet. */
+static int console_scale_capture(joint_group_control *group, double *q_model)
 {
-    double lift_m = SCALE_DEFAULT_LIFT_M;
-    double q_model[ELF3_MODEL_JOINT_COUNT];
-    double tcp_position[3];
-    double tcp_rotation[9];
-    double q_approach[ARM_DYNAMICS_CONTROLLED_JOINTS];
-    char error[256] = {0};
+    uint64_t sent_us[ARM_DYNAMICS_CONTROLLED_JOINTS];
+    flash_state *state = group->state;
+    if (group->count != ARM_DYNAMICS_CONTROLLED_JOINTS) {
+        fprintf(stderr, "joint_scale_teach: expected seven left-arm joints\n");
+        return -1;
+    }
+    for (size_t i = 0; i < group->count; ++i) {
+        joint_group_member *joint = &group->members[i];
+        const motor_runtime *runtime = &state->motors[joint->slot];
+        if (joint->motor.index != 15u + i || runtime->enabled) {
+            fprintf(stderr, "joint_scale_teach: expected disabled left_arm in order 15..21, "
+                    "index=%02u enabled=%d; support arm before disabling\n",
+                    joint->motor.index, runtime->enabled);
+            return -1;
+        }
+        joint->aux_enabled = runtime->mit_aux_enabled;
+        joint->torque = 0.0f;
+        joint->feedback_us = 0u;
+    }
+    /* Keep the full model and the stationary body snapshot from power_on.
+     * Never substitute a cached arm value, even if it looks recent. */
+    for (size_t i = 0; i < ELF3_MODEL_JOINT_COUNT; ++i) {
+        if (i >= 15u && i <= 21u) continue;
+        size_t slot;
+        const motor_map_entry *m = console_motor_by_index(state, i, &slot);
+        if (!m || !state->motors[slot].last_reply_us ||
+            !mit_reply_identifier_matches(state->motors[slot].last_reply.motor_id, m->id) ||
+            !isfinite(state->motors[slot].last_reply.position)) {
+            fprintf(stderr, "joint_scale_teach: missing body MIT position index=%02zu\n", i);
+            return -1;
+        }
+        q_model[i] = state->motors[slot].last_reply.position;
+    }
 
+    frame_ring_clear(&state->frames);
+    const uint64_t start_us = monotonic_time_us();
+    const uint64_t deadline_us = start_us + CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US;
+    for (size_t i = 0; i < group->count; ++i) {
+        sent_us[i] = monotonic_time_us();
+        if (stop_requested || sent_us[i] >= deadline_us ||
+            state->motors[group->members[i].slot].enabled ||
+            console_joint_send(group, i, false) != 0) {
+            fprintf(stderr, "joint_scale_teach: probe aborted index=%02zu\n", 15u + i);
+            return -1;
+        }
+    }
+    while (!stop_requested) {
+        if (console_joint_collect_frames(group, start_us, sent_us) != 0) {
+            fprintf(stderr, "joint_scale_teach: %s\n", group->reason);
+            return -1;
+        }
+        const uint64_t now = monotonic_time_us();
+        if (now >= deadline_us) {
+            fprintf(stderr, "joint_scale_teach: MIT snapshot timeout after %llu us, missing/late:",
+                    (unsigned long long)(now - start_us));
+            for (size_t i = 0; i < group->count; ++i) {
+                const joint_group_member *j = &group->members[i];
+                if (!j->feedback_us || j->feedback_us >= deadline_us)
+                    fprintf(stderr, " %02u(bus=%u,id=%u)", j->motor.index, j->motor.bus, j->motor.id);
+            }
+            fprintf(stderr, "\n");
+            return -1;
+        }
+        if (console_joint_fresh(group, now)) {
+            for (size_t i = 0; i < group->count; ++i) {
+                const joint_group_member *j = &group->members[i];
+                if (fabs(j->reply.velocity) > 0.1 ||
+                    j->reply.position < j->motion_limit.position_min ||
+                    j->reply.position > j->motion_limit.position_max) {
+                    fprintf(stderr, "joint_scale_teach: index=%02u moving or out of range, "
+                            "q=%.6f rad v=%.6f rad/s\n", j->motor.index,
+                            j->reply.position, j->reply.velocity);
+                    return -1;
+                }
+                q_model[15u + i] = j->reply.position;
+            }
+            printf("joint_scale_teach: MIT 7/7 in %llu us, response_us 15..21:",
+                   (unsigned long long)(now - start_us));
+            for (size_t i = 0; i < group->count; ++i)
+                printf(" %llu", (unsigned long long)(group->members[i].feedback_us - sent_us[i]));
+            printf("\n");
+            return 0;
+        }
+        console_control_sleep_until(now + 200u);
+    }
+    return -1;
+}
+
+static int console_joint_scale_teach_command(flash_state *state, int argc, char **argv)
+{
+    double lift_mm = SCALE_DEFAULT_LIFT_MM;
+    char config_path[PATH_LEN];
+    char error[256] = {0};
+    scale_teach_state sample = {0};
+    if (console_joint_active(state)) return -1;
+    g_scale_teach.valid = false;
     if ((argc != 2 && argc != 3) || strcmp(argv[1], "left_arm") != 0 ||
-        (argc == 3 && console_joint_number(argv[2], &lift_m) != 0) ||
-        (argc == 3 && (lift_m <= 0.0 || lift_m > 250.0))) {
+        (argc == 3 && console_joint_number(argv[2], &lift_mm) != 0) ||
+        lift_mm <= 0.0 || lift_mm > 250.0 ||
+        console_joint_config_path(state, config_path) != 0) {
         printf("usage: joint_scale_teach left_arm [lift_mm]\n");
         return -1;
     }
-    if (console_joint_active(state)) {
-        printf("joint_scale_teach: stop the active joint group first\n");
-        return -1;
-    }
-    /* A disabled motor does not necessarily stream feedback by itself.  The
-     * existing motor scan sends one harmless zero-MIT query frame per motor
-     * and waits for replies, without enabling any motor. */
-    if (console_probe_motors(state, 100u) != 0) {
-        fprintf(stderr, "joint_scale_teach: feedback refresh failed\n");
-        return -1;
-    }
-    lift_m /= 1000.0;
-    if (console_scale_ensure_dynamics(error, sizeof(error)) != 0 ||
-        console_scale_read_model_q(state, q_model, error, sizeof(error)) != 0 ||
-        arm_dynamics_compute_tcp_pose(g_scale_dynamics, q_model,
-                                      ELF3_MODEL_JOINT_COUNT, tcp_position,
-                                      tcp_rotation, error, sizeof(error)) != 0 ||
-        arm_dynamics_compute_vertical_approach(
-            g_scale_dynamics, q_model, ELF3_MODEL_JOINT_COUNT, lift_m,
-            q_approach, error, sizeof(error)) != 0) {
+    if (console_require_power(state) != 0) return -1;
+    joint_group_control *group = console_joint_load_group(state, config_path, "left_arm");
+    if (!group) return -1;
+    int result = -1;
+    sample.lift_m = lift_mm / 1000.0;
+    if (!group->dynamics &&
+        arm_dynamics_create(&group->dynamics, console_scale_urdf_path(),
+                            elf3_model_pinocchio_joints, ELF3_MODEL_JOINT_COUNT,
+                            elf3_left_arm_pinocchio_joints, error, sizeof(error)) != 0) {
         fprintf(stderr, "joint_scale_teach: %s\n", error);
-        return -1;
+        goto done;
     }
-    memset(&g_scale_teach, 0, sizeof(g_scale_teach));
-    g_scale_teach.valid = true;
-    memcpy(g_scale_teach.q_contact, q_model, sizeof(g_scale_teach.q_contact));
-    memcpy(g_scale_teach.q_approach, q_approach, sizeof(g_scale_teach.q_approach));
-    memcpy(g_scale_teach.tcp_position, tcp_position,
-           sizeof(g_scale_teach.tcp_position));
-    memcpy(g_scale_teach.tcp_rotation, tcp_rotation,
-           sizeof(g_scale_teach.tcp_rotation));
-    g_scale_teach.lift_m = lift_m;
-    printf("joint_scale_teach: captured left_arm scale centre in URDF base frame "
-           "p=[%.6f %.6f %.6f] m, lift=%.1f mm\n",
-           tcp_position[0], tcp_position[1], tcp_position[2], lift_m * 1000.0);
+    if (console_scale_capture(group, sample.q_contact) != 0) goto done;
     printf("  contact q15..q21:");
-    for (size_t i = 0u; i < ARM_DYNAMICS_CONTROLLED_JOINTS; ++i)
-        printf(" %.6f", q_model[15u + i]);
-    printf("\n  approach q15..q21:");
-    for (size_t i = 0u; i < ARM_DYNAMICS_CONTROLLED_JOINTS; ++i)
-        printf(" %.6f", q_approach[i]);
+    for (size_t i = 0; i < group->count; ++i) printf(" %.6f", sample.q_contact[15u + i]);
     printf("\n");
-    return 0;
+    if (arm_dynamics_compute_tcp_pose(group->dynamics, sample.q_contact, ELF3_MODEL_JOINT_COUNT,
+                                      sample.tcp_position, sample.tcp_rotation, error, sizeof(error)) != 0 ||
+        arm_dynamics_compute_vertical_approach(group->dynamics, sample.q_contact,
+                                               ELF3_MODEL_JOINT_COUNT, sample.lift_m,
+                                               sample.q_approach, error, sizeof(error)) != 0) {
+        fprintf(stderr, "joint_scale_teach: %s\n", error);
+        goto done;
+    }
+    for (size_t i = 0; i < group->count; ++i) {
+        if (!isfinite(sample.q_approach[i]) ||
+            sample.q_approach[i] < group->limits[i].position_min ||
+            sample.q_approach[i] > group->limits[i].position_max) {
+            fprintf(stderr, "joint_scale_teach: invalid approach index=%02zu\n", 15u + i);
+            goto done;
+        }
+    }
+    sample.valid = true;
+    g_scale_teach = sample;
+    printf("joint_scale_teach: captured left_arm TCP in URDF base frame "
+           "p=[%.6f %.6f %.6f] m, lift=%.1f mm\n",
+           sample.tcp_position[0], sample.tcp_position[1], sample.tcp_position[2], lift_mm);
+    printf("  approach q15..q21:");
+    for (size_t i = 0; i < group->count; ++i) printf(" %.6f", sample.q_approach[i]);
+    printf("\n");
+    result = 0;
+done:
+    console_joint_free(group);
+    return result;
 }
 
 static int console_joint_scale_approach_command(flash_state *state, int argc,

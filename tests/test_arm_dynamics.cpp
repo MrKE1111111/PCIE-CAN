@@ -79,6 +79,40 @@ int main(int argc, char **argv)
     std::printf("arm_dynamics: ELF3 full-model left-arm gravity at q=0");
     for (double value : tau) std::printf(" %.9g", value);
     std::printf("\n");
+    // Regression: measured left-arm posture, wrist offset included. Verify actual
+    // FK displacement, not just convergence of the solver's internal residual.
+    double pose[29] = {};
+    const double arm[] = {-0.48505,0.37900,-0.17720,0.70592,2.85439,1.24189,-0.18482};
+    for (int i = 0; i < 7; ++i) pose[15+i] = arm[i];
+    require(!arm_dynamics_compute_tcp_pose(dynamics, pose, 29, tcp_position, tcp_rotation,
+                                            error, sizeof error), error);
+    require(!arm_dynamics_compute_tcp_jacobian(dynamics, pose, 29, tcp_jacobian,
+                                                error, sizeof error), error);
+    require(!arm_dynamics_compute_tcp_force_torque(dynamics, pose, 29, force, tau_force,
+                                                   error, sizeof error), error);
+    constexpr double h = 1e-6;
+    double p[3], R[9];
+    for (int i = 0; i < 7; ++i) {
+        double pm[3];
+        pose[15+i] = arm[i] - h;
+        require(!arm_dynamics_compute_tcp_pose(dynamics, pose, 29, pm, R, error, sizeof error), error);
+        pose[15+i] = arm[i] + h;
+        require(!arm_dynamics_compute_tcp_pose(dynamics, pose, 29, p, R, error, sizeof error), error);
+        pose[15+i] = arm[i];
+        for (int k = 0; k < 3; ++k)
+            require(std::abs((p[k]-pm[k])/(2*h) - tcp_jacobian[7*k+i]) < 1e-7, "TCP Jv vs FK");
+        require(std::abs(tau_force[i] + 10*(p[2]-pm[2])/(2*h)) < 1e-6, "force vs FK");
+    }
+    require(!arm_dynamics_compute_vertical_approach(dynamics, pose, 29, 0.010,
+                                                     q_approach, error, sizeof error), error);
+    for (int i = 0; i < 7; ++i) pose[15+i] = q_approach[i];
+    require(!arm_dynamics_compute_tcp_pose(dynamics, pose, 29, p, R, error, sizeof error), error);
+    for (int i = 0; i < 3; ++i)
+        require(std::abs(p[i]-tcp_position[i]-(i == 2 ? 0.010 : 0.0)) < 1e-5, "lift displacement");
+    for (int i = 0; i < 9; ++i)
+        require(std::abs(R[i]-tcp_rotation[i]) < 1e-4, "lift rotation");
+    std::printf("TCP lift delta_mm = %.6f %.6f %.6f\n", 1000*(p[0]-tcp_position[0]),
+                1000*(p[1]-tcp_position[1]), 1000*(p[2]-tcp_position[2]));
     arm_dynamics_destroy(dynamics);
     return 0;
 }

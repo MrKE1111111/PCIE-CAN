@@ -189,9 +189,10 @@ static int compute_pose_and_jacobian(arm_dynamics_t *dynamics,
         pinocchio::computeJointJacobians(dynamics->model, *dynamics->data, pin_q);
         Eigen::Matrix<double, 6, Eigen::Dynamic> full =
             Eigen::Matrix<double, 6, Eigen::Dynamic>::Zero(6, dynamics->model.nv);
+        // Linear rows must refer to the wrist origin before shifting to the TCP.
         pinocchio::getJointJacobian(dynamics->model, *dynamics->data,
                                     dynamics->tcp_joint_id,
-                                    pinocchio::ReferenceFrame::WORLD, full);
+                                    pinocchio::ReferenceFrame::LOCAL_WORLD_ALIGNED, full);
         const Eigen::Vector3d r_world = (*rotation) * kTcpOffset;
         for (size_t i = 0u; i < ARM_DYNAMICS_CONTROLLED_JOINTS; ++i) {
             const int v = dynamics->controlled_v_indices[i];
