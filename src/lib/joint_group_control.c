@@ -14,6 +14,9 @@
 #endif
 
 #define ELF3_MODEL_JOINT_COUNT 29u
+#define SCALE_DEFAULT_LIFT_M 0.03
+#define SCALE_CONTACT_DURATION_MS 1000u
+#define SCALE_MAX_FORCE_N 100.0
 
 static const char *const elf3_model_pinocchio_joints[ELF3_MODEL_JOINT_COUNT] = {
     "waist_y_joint", "waist_x_joint", "waist_z_joint",
@@ -57,6 +60,35 @@ typedef enum
     JOINT_GROUP_STOPPED,
     JOINT_GROUP_FAILED,
 } joint_group_phase;
+
+typedef enum
+{
+    SCALE_PHASE_NONE,
+    SCALE_PHASE_APPROACH,
+    SCALE_PHASE_CONTACT,
+    SCALE_PHASE_FORCE,
+    SCALE_PHASE_RETRACT,
+} scale_phase;
+
+typedef enum
+{
+    SCALE_SUBMIT_NONE,
+    SCALE_SUBMIT_APPROACH,
+} scale_submit_kind;
+
+typedef struct
+{
+    bool valid;
+    double q_contact[ELF3_MODEL_JOINT_COUNT];
+    double q_approach[ARM_DYNAMICS_CONTROLLED_JOINTS];
+    double tcp_position[3];
+    double tcp_rotation[9];
+    double lift_m;
+} scale_teach_state;
+
+static scale_teach_state g_scale_teach;
+static arm_dynamics_t *g_scale_dynamics;
+static scale_submit_kind g_scale_submit = SCALE_SUBMIT_NONE;
 
 typedef struct
 {
@@ -155,6 +187,14 @@ typedef struct joint_group_control
     arm_dynamics_t *dynamics;
     bool pinocchio_gravity;
     size_t model_q_count;
+    bool scale_enabled;
+    scale_phase scale_phase;
+    bool scale_force_pending;
+    bool scale_force_active;
+    bool scale_retracting;
+    double scale_force_n;
+    double scale_contact[ARM_DYNAMICS_CONTROLLED_JOINTS];
+    double scale_approach[ARM_DYNAMICS_CONTROLLED_JOINTS];
 } joint_group_control;
 
 static void console_joint_reason(joint_group_control *group, const char *format, ...)
@@ -217,6 +257,57 @@ static int console_joint_number(const char *text, double *value)
     errno = 0;
     *value = strtod(text, &end);
     return errno == 0 && end != text && *trim_space(end) == '\0' && isfinite(*value) ? 0 : -1;
+}
+
+static const char *console_scale_urdf_path(void)
+{
+    const char *path = getenv("BXI_PINOCCHIO_URDF");
+    return path != NULL && path[0] != '\0' ? path : ELF3_URDF;
+}
+
+static int console_scale_ensure_dynamics(char *error, size_t error_size)
+{
+    if (g_scale_dynamics != NULL) return 0;
+    return arm_dynamics_create(&g_scale_dynamics, console_scale_urdf_path(),
+                               elf3_model_pinocchio_joints,
+                               ELF3_MODEL_JOINT_COUNT,
+                               elf3_left_arm_pinocchio_joints,
+                               error, error_size);
+}
+
+static int console_scale_read_model_q(flash_state *state,
+                                      double q_model[ELF3_MODEL_JOINT_COUNT],
+                                      char *error, size_t error_size)
+{
+    const uint64_t now = monotonic_time_us();
+    for (size_t i = 0u; i < ELF3_MODEL_JOINT_COUNT; ++i) {
+        size_t slot = 0u;
+        const motor_map_entry *motor =
+            console_motor_by_index(state, (unsigned int)i, &slot);
+        if (motor == NULL || !state->motors[slot].online ||
+            state->motors[slot].last_reply_us == 0u ||
+            now < state->motors[slot].last_reply_us ||
+            now - state->motors[slot].last_reply_us >=
+                CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US ||
+            !isfinite(state->motors[slot].last_reply.position)) {
+            snprintf(error, error_size,
+                     "feedback for full-model joint %02zu is missing or stale", i);
+            return -1;
+        }
+        q_model[i] = state->motors[slot].last_reply.position;
+    }
+    return 0;
+}
+
+static const char *console_scale_phase_name(scale_phase phase)
+{
+    switch (phase) {
+    case SCALE_PHASE_APPROACH: return "approach";
+    case SCALE_PHASE_CONTACT: return "contact";
+    case SCALE_PHASE_FORCE: return "force";
+    case SCALE_PHASE_RETRACT: return "retract";
+    default: return "none";
+    }
 }
 
 /* This loader knows motor indices, but has no left/right-arm special cases. */
@@ -756,7 +847,10 @@ static void *console_joint_worker(void *argument)
             acquired = true;
             double elapsed_s = (now - trajectory_us) / 1000000.0;
             double gravity_torque[ARM_DYNAMICS_CONTROLLED_JOINTS] = {0.0};
+            double scale_force_torque[ARM_DYNAMICS_CONTROLLED_JOINTS] = {0.0};
             double model_q[ELF3_MODEL_JOINT_COUNT] = {0.0};
+            bool scale_force_active = false;
+            double scale_force_n = 0.0;
             int sample_result;
             if (group->fourier_active) {
                 joint_fourier_sample_info info;
@@ -785,6 +879,20 @@ static void *console_joint_worker(void *argument)
                 console_joint_reason(group, "invalid_reference");
                 failed = true;
                 break;
+            }
+            if (!group->cycling && !group->fourier_active &&
+                elapsed_s >= group->trajectory.duration_s) {
+                pthread_mutex_lock(&group->lock);
+                group->phase = JOINT_GROUP_HOLDING;
+                if (group->scale_force_pending) {
+                    group->scale_force_pending = false;
+                    group->scale_force_active = true;
+                    group->scale_phase = SCALE_PHASE_FORCE;
+                } else if (group->scale_retracting) {
+                    group->scale_retracting = false;
+                    group->scale_phase = SCALE_PHASE_APPROACH;
+                }
+                pthread_mutex_unlock(&group->lock);
             }
             if (group->pinocchio_gravity) {
                 char dynamics_error[256] = {0};
@@ -815,11 +923,23 @@ static void *console_joint_worker(void *argument)
                     failed = true;
                     break;
                 }
-            }
-            if (!group->cycling && !group->fourier_active && elapsed_s >= group->trajectory.duration_s) {
                 pthread_mutex_lock(&group->lock);
-                group->phase = JOINT_GROUP_HOLDING;
+                scale_force_active = group->scale_enabled &&
+                                     group->scale_force_active;
+                scale_force_n = group->scale_force_n;
                 pthread_mutex_unlock(&group->lock);
+                if (scale_force_active) {
+                    const double force_xyz[3] = {0.0, 0.0, -scale_force_n};
+                    if (arm_dynamics_compute_tcp_force_torque(
+                            group->dynamics, model_q, group->model_q_count,
+                            force_xyz, scale_force_torque, dynamics_error,
+                            sizeof(dynamics_error)) != 0) {
+                        console_joint_reason(group, "Pinocchio TCP force: %s",
+                                             dynamics_error);
+                        failed = true;
+                        break;
+                    }
+                }
             }
             /* Validate/compute every member before transmitting this cycle. */
             for (size_t i = 0u; i < group->count; i++) {
@@ -846,7 +966,8 @@ static void *console_joint_worker(void *argument)
                 if (group->pinocchio_gravity) {
                     const double wire_limit = fmin(-joint->wire_limits.t_min,
                                                    joint->wire_limits.t_max);
-                    const double total = (double)joint->torque + gravity_torque[i];
+                    const double total = (double)joint->torque + gravity_torque[i] +
+                                         scale_force_torque[i];
                     joint->torque = (float)fmin(fmax(total, -wire_limit), wire_limit);
                 }
                 group->telemetry[i].control_updated = true;
@@ -1070,6 +1191,37 @@ static int console_joint_submit_extended(flash_state *state, const char *config_
         console_joint_free(group);
         return -1;
     }
+    if (g_scale_submit == SCALE_SUBMIT_APPROACH) {
+        if (!g_scale_teach.valid || strcmp(name, "left_arm") != 0 ||
+            group->count != ARM_DYNAMICS_CONTROLLED_JOINTS) {
+            g_scale_submit = SCALE_SUBMIT_NONE;
+            joint_fourier_profile_free(&profile);
+            console_joint_free(group);
+            fprintf(stderr, "joint_scale_approach: no valid left-arm teaching data\n");
+            return -1;
+        }
+        group->scale_enabled = true;
+        group->scale_phase = SCALE_PHASE_APPROACH;
+        memcpy(group->scale_contact, g_scale_teach.q_contact + 15u,
+               sizeof(group->scale_contact));
+        memcpy(group->scale_approach, g_scale_teach.q_approach,
+               sizeof(group->scale_approach));
+        group->pinocchio_gravity = true;
+        if (group->dynamics == NULL &&
+            arm_dynamics_create(&group->dynamics, console_scale_urdf_path(),
+                                elf3_model_pinocchio_joints,
+                                ELF3_MODEL_JOINT_COUNT,
+                                elf3_left_arm_pinocchio_joints,
+                                rt_error, sizeof(rt_error)) != 0) {
+            g_scale_submit = SCALE_SUBMIT_NONE;
+            joint_fourier_profile_free(&profile);
+            console_joint_free(group);
+            fprintf(stderr, "joint_scale_approach: Pinocchio model: %s\n", rt_error);
+            return -1;
+        }
+        group->model_q_count = ELF3_MODEL_JOINT_COUNT;
+    }
+    g_scale_submit = SCALE_SUBMIT_NONE;
     if (console_require_power(state) != 0) {
         console_joint_free(group);
         return -1;
@@ -1176,6 +1328,10 @@ static void console_joint_status(const flash_state *state)
     unsigned int cycle_index;
     double cycle_first, cycle_second, cycle_leg_s;
     bool fourier_active;
+    bool scale_enabled;
+    scale_phase scale_phase_snapshot;
+    bool scale_force_active;
+    double scale_force_n;
     size_t harmonics;
     double period_s, ramp_s;
     uint64_t repetitions;
@@ -1211,6 +1367,10 @@ static void console_joint_status(const flash_state *state)
     ramp_s = group->fourier.ramp_s;
     repetitions = group->fourier.repetitions;
     fourier_info = group->fourier_info;
+    scale_enabled = group->scale_enabled;
+    scale_phase_snapshot = group->scale_phase;
+    scale_force_active = group->scale_force_active;
+    scale_force_n = group->scale_force_n;
     snprintf(reason, sizeof(reason), "%s", group->reason);
     pthread_mutex_unlock(&group->lock);
     printf("joint_status: group=%s count=%zu phase=%s\n"
@@ -1237,6 +1397,11 @@ static void console_joint_status(const flash_state *state)
                "  stage=%s phase_s=%.3f completed_periods=%llu repetitions=%llu\n",
                harmonics, period_s, ramp_s, stages[fourier_info.stage], fourier_info.phase_s,
                (unsigned long long)fourier_info.completed_periods, (unsigned long long)repetitions);
+    }
+    if (scale_enabled) {
+        printf("joint_scale: phase=%s force_active=%s force_N=%.3f\n",
+               console_scale_phase_name(scale_phase_snapshot),
+               scale_force_active ? "yes" : "no", scale_force_n);
     }
     printf("\n  Position [rad]\n");
     printf("%-6s %13s %13s %13s %13s\n", "index", "qA_rad", "qB_rad", "target_rad", "pos_rad");
@@ -1370,6 +1535,178 @@ static int console_joint_move_command(flash_state *state, int argc, char **argv)
         printf("usage: joint_move <group> <duration_ms> <delta_rad...>\n");
     }
     return ret;
+}
+
+static int console_joint_scale_teach_command(flash_state *state, int argc,
+                                             char **argv)
+{
+    double lift_m = SCALE_DEFAULT_LIFT_M;
+    double q_model[ELF3_MODEL_JOINT_COUNT];
+    double tcp_position[3];
+    double tcp_rotation[9];
+    double q_approach[ARM_DYNAMICS_CONTROLLED_JOINTS];
+    char error[256] = {0};
+
+    if ((argc != 2 && argc != 3) || strcmp(argv[1], "left_arm") != 0 ||
+        (argc == 3 && console_joint_number(argv[2], &lift_m) != 0) ||
+        (argc == 3 && (lift_m <= 0.0 || lift_m > 250.0))) {
+        printf("usage: joint_scale_teach left_arm [lift_mm]\n");
+        return -1;
+    }
+    if (console_joint_active(state)) {
+        printf("joint_scale_teach: stop the active joint group first\n");
+        return -1;
+    }
+    lift_m /= 1000.0;
+    if (console_scale_ensure_dynamics(error, sizeof(error)) != 0 ||
+        console_scale_read_model_q(state, q_model, error, sizeof(error)) != 0 ||
+        arm_dynamics_compute_tcp_pose(g_scale_dynamics, q_model,
+                                      ELF3_MODEL_JOINT_COUNT, tcp_position,
+                                      tcp_rotation, error, sizeof(error)) != 0 ||
+        arm_dynamics_compute_vertical_approach(
+            g_scale_dynamics, q_model, ELF3_MODEL_JOINT_COUNT, lift_m,
+            q_approach, error, sizeof(error)) != 0) {
+        fprintf(stderr, "joint_scale_teach: %s\n", error);
+        return -1;
+    }
+    memset(&g_scale_teach, 0, sizeof(g_scale_teach));
+    g_scale_teach.valid = true;
+    memcpy(g_scale_teach.q_contact, q_model, sizeof(g_scale_teach.q_contact));
+    memcpy(g_scale_teach.q_approach, q_approach, sizeof(g_scale_teach.q_approach));
+    memcpy(g_scale_teach.tcp_position, tcp_position,
+           sizeof(g_scale_teach.tcp_position));
+    memcpy(g_scale_teach.tcp_rotation, tcp_rotation,
+           sizeof(g_scale_teach.tcp_rotation));
+    g_scale_teach.lift_m = lift_m;
+    printf("joint_scale_teach: captured left_arm scale centre in URDF base frame "
+           "p=[%.6f %.6f %.6f] m, lift=%.1f mm\n",
+           tcp_position[0], tcp_position[1], tcp_position[2], lift_m * 1000.0);
+    printf("  contact q15..q21:");
+    for (size_t i = 0u; i < ARM_DYNAMICS_CONTROLLED_JOINTS; ++i)
+        printf(" %.6f", q_model[15u + i]);
+    printf("\n  approach q15..q21:");
+    for (size_t i = 0u; i < ARM_DYNAMICS_CONTROLLED_JOINTS; ++i)
+        printf(" %.6f", q_approach[i]);
+    printf("\n");
+    return 0;
+}
+
+static int console_joint_scale_approach_command(flash_state *state, int argc,
+                                                char **argv)
+{
+    char config_path[PATH_LEN];
+    unsigned int duration_ms = 1500u;
+    int ret;
+
+    if ((argc != 2 && argc != 3) || strcmp(argv[1], "left_arm") != 0 ||
+        (argc == 3 && (parse_uint_arg(argv[2], &duration_ms) != 0 ||
+                       duration_ms == 0u ||
+                       duration_ms > CONSOLE_CONTROL_MAX_DURATION_MS))) {
+        printf("usage: joint_scale_approach left_arm [duration_ms]\n");
+        return -1;
+    }
+    if (!g_scale_teach.valid) {
+        printf("joint_scale_approach: run joint_scale_teach first\n");
+        return -1;
+    }
+    if (console_joint_active(state)) {
+        printf("joint_scale_approach: stop the active joint group first\n");
+        return -1;
+    }
+    if (console_joint_config_path(state, config_path) != 0) {
+        fprintf(stderr, "joint_scale_approach: cannot resolve joint_groups.csv\n");
+        return -1;
+    }
+    g_scale_submit = SCALE_SUBMIT_APPROACH;
+    ret = console_joint_submit(state, config_path, "left_arm",
+                               ARM_DYNAMICS_CONTROLLED_JOINTS,
+                               g_scale_teach.q_approach, duration_ms, false);
+    g_scale_submit = SCALE_SUBMIT_NONE;
+    if (ret != 0) {
+        printf("usage: joint_scale_approach left_arm [duration_ms]\n");
+        return ret;
+    }
+    printf("joint_scale_approach: moving above taught scale centre; it will hold "
+           "until joint_scale_force or joint_stop\n");
+    return 0;
+}
+
+static int console_joint_scale_force_command(flash_state *state, int argc,
+                                             char **argv)
+{
+    joint_group_control *group = state->joint_group;
+    double force_n;
+    int ret;
+
+    if (argc != 3 || strcmp(argv[1], "left_arm") != 0 ||
+        console_joint_number(argv[2], &force_n) != 0 || force_n <= 0.0 ||
+        force_n > SCALE_MAX_FORCE_N) {
+        printf("usage: joint_scale_force left_arm <downward_force_N>\n");
+        return -1;
+    }
+    if (group == NULL || !console_joint_active(state)) {
+        printf("joint_scale_force: run joint_scale_approach and wait for holding\n");
+        return -1;
+    }
+    pthread_mutex_lock(&group->lock);
+    if (!group->scale_enabled || group->phase != JOINT_GROUP_HOLDING ||
+        group->pending || group->scale_force_active || group->scale_force_pending) {
+        pthread_mutex_unlock(&group->lock);
+        printf("joint_scale_force: the arm must be holding at the approach point\n");
+        return -1;
+    }
+    ret = console_joint_store_request(
+        group, group->count, group->scale_contact, SCALE_CONTACT_DURATION_MS,
+        false, NULL, NULL, NULL);
+    if (ret == 0) {
+        group->scale_force_n = force_n;
+        group->scale_force_pending = true;
+        group->scale_force_active = false;
+        group->scale_phase = SCALE_PHASE_CONTACT;
+    }
+    pthread_mutex_unlock(&group->lock);
+    if (ret != 0) return ret;
+    printf("joint_scale_force: moving to the taught contact and then applying "
+           "%.3f N downward continuously; use joint_scale_force_stop to retract\n",
+           force_n);
+    return 0;
+}
+
+static int console_joint_scale_force_stop_command(flash_state *state, int argc,
+                                                  char **argv)
+{
+    joint_group_control *group = state->joint_group;
+    int ret;
+
+    if (argc != 1) {
+        printf("usage: joint_scale_force_stop\n");
+        return -1;
+    }
+    if (group == NULL || !console_joint_active(state)) {
+        printf("joint_scale_force_stop: no active scale group\n");
+        return -1;
+    }
+    pthread_mutex_lock(&group->lock);
+    if (!group->scale_enabled || (!group->scale_force_active &&
+                                  !group->scale_force_pending)) {
+        pthread_mutex_unlock(&group->lock);
+        printf("joint_scale_force_stop: scale force is not active\n");
+        return -1;
+    }
+    ret = console_joint_store_request(
+        group, group->count, group->scale_approach, SCALE_CONTACT_DURATION_MS,
+        false, NULL, NULL, NULL);
+    if (ret == 0) {
+        group->scale_force_active = false;
+        group->scale_force_pending = false;
+        group->scale_retracting = true;
+        group->scale_phase = SCALE_PHASE_RETRACT;
+    }
+    pthread_mutex_unlock(&group->lock);
+    if (ret != 0) return ret;
+    printf("joint_scale_force_stop: force disabled; retracting to the approach "
+           "point and holding there\n");
+    return 0;
 }
 
 static int console_feedback_copy_config(const char *source, const char *base, const char *suffix)

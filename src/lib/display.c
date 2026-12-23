@@ -11,11 +11,19 @@ static void console_print_help(bool chinese, bool verbose)
         printf("  多关节控制：joint_move <group> <duration_ms> <delta_rad...>\n");
         printf("             joint_cycle <group> <index00> <first_rad> <second_rad> <leg_ms>\n");
         printf("             joint_fourier <group> <period_ms> <ramp_ms> <repetitions> <csv_path>\n");
+        printf("             joint_scale_teach left_arm [lift_mm]\n");
+        printf("             joint_scale_approach left_arm [duration_ms]\n");
+        printf("             joint_scale_force left_arm <downward_force_N>\n");
+        printf("             joint_scale_force_stop\n");
         printf("             joint_status    joint_stop\n");
     } else {
         printf("  Joint groups: joint_move <group> <duration_ms> <delta_rad...>\n");
         printf("                joint_cycle <group> <index00> <first_rad> <second_rad> <leg_ms>\n");
         printf("                joint_fourier <group> <period_ms> <ramp_ms> <repetitions> <csv_path>\n");
+        printf("                joint_scale_teach left_arm [lift_mm]\n");
+        printf("                joint_scale_approach left_arm [duration_ms]\n");
+        printf("                joint_scale_force left_arm <downward_force_N>\n");
+        printf("                joint_scale_force_stop\n");
         printf("                joint_status    joint_stop\n");
     }
     if (verbose) {
@@ -25,6 +33,8 @@ static void console_print_help(bool chinese, bool verbose)
         printf("      joint_fourier: absolute CSV offsets/coefficient angles; missing rows hold initial angles.\n");
         printf("      repetitions=0 repeats until joint_stop; finite runs ramp out then hold qF(0).\n");
         printf("      joint_stop sends zero torque and disable to selected joints; support the mechanism.\n");
+        printf("      joint_scale_teach captures the scale centre from current feedback while joints may be disabled.\n");
+        printf("      joint_scale_force has no timeout; use joint_scale_force_stop to retract and hold.\n");
     }
     if (!verbose) {
         if (chinese) {
@@ -37,6 +47,10 @@ static void console_print_help(bool chinese, bool verbose)
             printf("             mit_enable_single <index00>    mit_disable_single <index00>\n");
             printf("             mit_set <index00> <pos> <torque> <vel> <kp> <kd>    stand_up\n");
             printf("             stand_sine [amplitude] [freq_hz] [duration_ms]\n\n");
+            printf("  电子秤测试：joint_scale_teach left_arm [lift_mm]\n");
+            printf("             joint_scale_approach left_arm [duration_ms]\n");
+            printf("             joint_scale_force left_arm <downward_force_N>\n");
+            printf("             joint_scale_force_stop（回到接近点并保持）\n\n");
             printf("  闭环调试：  " SPEED_CONTROL_CONFIG_USAGE "    " POSITION_CONTROL_CONFIG_USAGE "\n");
             printf("             " SPEED_CONTROL_USAGE "\n");
             printf("             " POSITION_CONTROL_USAGE "\n");
@@ -63,6 +77,10 @@ static void console_print_help(bool chinese, bool verbose)
             printf("                " SPEED_CONTROL_USAGE "\n");
             printf("                " POSITION_CONTROL_USAGE "\n");
             printf("                " POSITION_SINE_USAGE "\n\n");
+            printf("  Scale test:   joint_scale_teach left_arm [lift_mm]\n");
+            printf("                joint_scale_approach left_arm [duration_ms]\n");
+            printf("                joint_scale_force left_arm <downward_force_N>\n");
+            printf("                joint_scale_force_stop (retract and hold)\n\n");
             printf("  Registers:    reg_read <index00|all> <reg_index> [wait_ms]\n");
             printf("                reg_write <index00|all> <reg_index> <type> <value> [wait_ms]\n");
             printf("                reg_save <index00|all> [wait_ms]    reg_info <index00|all> [wait_ms]\n\n");

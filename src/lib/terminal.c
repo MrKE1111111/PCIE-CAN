@@ -135,6 +135,9 @@ static int console_run_command(flash_state *state, int argc, char **argv)
     }
     if (console_joint_active(state) && strcmp(cmd, "joint_move") != 0 && strcmp(cmd, "joint_cycle") != 0 &&
         strcmp(cmd, "joint_fourier") != 0 &&
+        strcmp(cmd, "joint_scale_force") != 0 &&
+        strcmp(cmd, "joint_scale_force_stop") != 0 &&
+        strcmp(cmd, "joint_scale_stop") != 0 &&
         strcmp(cmd, "joint_status") != 0 && strcmp(cmd, "joint_stop") != 0 &&
         strcmp(cmd, "motor_list") != 0 && strcmp(cmd, "can_status") != 0 &&
         strcmp(cmd, "help") != 0 && strcmp(cmd, "-h") != 0 && strcmp(cmd, "?") != 0 &&
@@ -150,6 +153,19 @@ static int console_run_command(flash_state *state, int argc, char **argv)
     }
     if (strcmp(cmd, "joint_fourier") == 0) {
         return console_joint_fourier_command(state, argc, argv);
+    }
+    if (strcmp(cmd, "joint_scale_teach") == 0) {
+        return console_joint_scale_teach_command(state, argc, argv);
+    }
+    if (strcmp(cmd, "joint_scale_approach") == 0) {
+        return console_joint_scale_approach_command(state, argc, argv);
+    }
+    if (strcmp(cmd, "joint_scale_force") == 0) {
+        return console_joint_scale_force_command(state, argc, argv);
+    }
+    if (strcmp(cmd, "joint_scale_force_stop") == 0 ||
+        strcmp(cmd, "joint_scale_stop") == 0) {
+        return console_joint_scale_force_stop_command(state, argc, argv);
     }
     if (strcmp(cmd, "joint_status") == 0 || strcmp(cmd, "joint_stop") == 0) {
         if (argc != 1) {
