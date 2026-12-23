@@ -279,7 +279,10 @@ static int console_scale_read_model_q(flash_state *state,
                                       double q_model[ELF3_MODEL_JOINT_COUNT],
                                       char *error, size_t error_size)
 {
-    const uint64_t now = monotonic_time_us();
+    /* motor_runtime.last_reply_us is populated from frame.time_us, which uses
+     * the wall clock.  Compare it with the same clock instead of the control
+     * thread's monotonic clock. */
+    const uint64_t now = time_us();
     for (size_t i = 0u; i < ELF3_MODEL_JOINT_COUNT; ++i) {
         size_t slot = 0u;
         const motor_map_entry *motor =
@@ -1555,6 +1558,13 @@ static int console_joint_scale_teach_command(flash_state *state, int argc,
     }
     if (console_joint_active(state)) {
         printf("joint_scale_teach: stop the active joint group first\n");
+        return -1;
+    }
+    /* A disabled motor does not necessarily stream feedback by itself.  The
+     * existing motor scan sends one harmless zero-MIT query frame per motor
+     * and waits for replies, without enabling any motor. */
+    if (console_probe_motors(state, 100u) != 0) {
+        fprintf(stderr, "joint_scale_teach: feedback refresh failed\n");
         return -1;
     }
     lift_m /= 1000.0;
