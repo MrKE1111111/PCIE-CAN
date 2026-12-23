@@ -287,15 +287,23 @@ static int console_scale_read_model_q(flash_state *state,
         size_t slot = 0u;
         const motor_map_entry *motor =
             console_motor_by_index(state, (unsigned int)i, &slot);
-        if (motor == NULL || !state->motors[slot].online ||
-            state->motors[slot].last_reply_us == 0u ||
-            now < state->motors[slot].last_reply_us ||
-            now - state->motors[slot].last_reply_us >=
-                CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US ||
-            !isfinite(state->motors[slot].last_reply.position)) {
+        const bool arm_joint = i >= 15u && i < 22u;
+        const uint64_t reply_us = motor == NULL ? 0u :
+                                  state->motors[slot].last_reply_us;
+        const bool position_valid = motor != NULL && reply_us != 0u &&
+                                    isfinite(state->motors[slot].last_reply.position);
+        const bool reply_fresh = position_valid && now >= reply_us &&
+                                 now - reply_us < CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US;
+        if (!position_valid || (arm_joint &&
+                                (!state->motors[slot].online || !reply_fresh))) {
             snprintf(error, error_size,
-                     "feedback for full-model joint %02zu is missing or stale", i);
+                     "feedback for controlled joint %02zu is missing or stale", i);
             return -1;
+        }
+        if (!arm_joint && !reply_fresh) {
+            fprintf(stderr,
+                    "joint_scale_teach: using last known body joint %02zu position\n",
+                    i);
         }
         q_model[i] = state->motors[slot].last_reply.position;
     }
