@@ -212,6 +212,7 @@ static int console_send_special(flash_state *state,
     bool quiet_all_enable_disable = selected_slot < 0 &&
                                     (command == BXI_MOTOR_CMD_ENABLE ||
                                      command == BXI_MOTOR_CMD_DISABLE);
+    uint64_t sent_us[MOTOR_MAP_MAX] = {0};
     size_t i;
     size_t total = 0u;
     size_t sent = 0u;
@@ -231,7 +232,7 @@ static int console_send_special(flash_state *state,
         if (selected_slot >= 0 && i != (size_t)selected_slot) {
             continue;
         }
-        if (command == BXI_MOTOR_CMD_ZERO && state->motors[i].enabled) {
+        if (command == BXI_MOTOR_CMD_ZERO && motor_may_be_enabled(&state->motors[i])) {
             printf("%s: start total=%zu\n", name, total);
             printf("[motor%02u]: failed reason=enabled bus=%u id=%u\n",
                    state->config.entries[i].index,
@@ -257,6 +258,7 @@ static int console_send_special(flash_state *state,
         }
         console_use_motor(state, m);
         console_expect_reply(state, m->bus);
+        sent_us[i] = monotonic_time_us();
         if (send_debug_special(state, command) == 0) {
             sent_ok[i] = true;
             sent++;
@@ -275,6 +277,23 @@ static int console_send_special(flash_state *state,
 
     for (i = 0u; i < state->config.entry_count; i++) {
         if (selected_slot >= 0 && i != (size_t)selected_slot) {
+            continue;
+        }
+        motor_runtime *runtime = &state->motors[i];
+        if (runtime->disable_unconfirmed) {
+            if (sent_ok[i] && runtime->last_enable_feedback_us >= sent_us[i] &&
+                (command == BXI_MOTOR_CMD_ENABLE || command == BXI_MOTOR_CMD_DISABLE)) {
+                if (!runtime->mit_aux_enabled)
+                    runtime->enabled = command == BXI_MOTOR_CMD_ENABLE;
+                if (runtime->enabled == (command == BXI_MOTOR_CMD_ENABLE))
+                    runtime->disable_unconfirmed = false;
+            }
+            if (sent_ok[i] && runtime->disable_unconfirmed) {
+                sent_ok[i] = false;
+                --sent;
+                fprintf(stderr, "%s: motor%02u state still unconfirmed\n",
+                        name, state->config.entries[i].index);
+            }
             continue;
         }
         if (command == BXI_MOTOR_CMD_ENABLE) {
@@ -619,7 +638,7 @@ static int console_power_off(flash_state *state)
         return 0;
     }
     for (i = 0u; i < state->config.entry_count; i++) {
-        any_enabled |= state->motors[i].enabled;
+        any_enabled |= motor_may_be_enabled(&state->motors[i]);
     }
     if (any_enabled) {
         console_send_special(state, -1, BXI_MOTOR_CMD_DISABLE, "mit_disable_all");
@@ -634,6 +653,7 @@ static int console_power_off(flash_state *state)
     for (i = 0u; i < state->config.entry_count; i++) {
         state->motors[i].online = false;
         state->motors[i].enabled = false;
+        state->motors[i].disable_unconfirmed = false;
     }
     printf("power_off: done total=1 success=1 failed=0\n");
     return 0;
@@ -705,7 +725,7 @@ static int console_motor_set(flash_state *state, int argc, char **argv)
     }
     printf("mit_set: start total=1 index=%02u bus=%u id=%u\n",
            motor->index, motor->bus, motor->id);
-    if (!state->motors[slot].enabled) {
+    if (!motor_ready_for_control(&state->motors[slot])) {
         printf("[motor%02u]: failed bus=%u id=%u reason=not_enabled\n",
                motor->index, motor->bus, motor->id);
         printf("mit_set: done total=1 success=0 failed=1\n");
@@ -1063,7 +1083,7 @@ static int console_run_motor_control(flash_state *state, const motor_map_entry *
     if (console_require_power(state) != 0) {
         return -1;
     }
-    if (!state->motors[slot].enabled) {
+    if (!motor_ready_for_control(&state->motors[slot])) {
         printf("[motor%02u]: failed bus=%u id=%u reason=not_enabled\n",
                motor->index, motor->bus, motor->id);
         return -1;
@@ -1220,7 +1240,7 @@ static int console_stand_sine(flash_state *state, int argc, char **argv)
         const motor_map_entry *motor = &state->config.entries[i];
         const bxi_motor_limits *limits = limits_for_entry(state, motor);
 
-        if (!state->motors[i].online || !state->motors[i].enabled ||
+        if (!state->motors[i].online || !motor_ready_for_control(&state->motors[i]) ||
             limits->p_min >= 0.0f) {
             continue;
         }
@@ -1264,7 +1284,7 @@ static int console_stand_sine(flash_state *state, int argc, char **argv)
             float kp;
             float kd;
 
-            if (!state->motors[i].online || !state->motors[i].enabled ||
+            if (!state->motors[i].online || !motor_ready_for_control(&state->motors[i]) ||
                 limits->p_min >= 0.0f) {
                 continue;
             }
@@ -1305,7 +1325,7 @@ static int console_move_zero(flash_state *state)
     }
     memset(send_failed, 0, sizeof(send_failed));
     for (i = 0u; i < state->config.entry_count; i++) {
-        if (state->motors[i].online && state->motors[i].enabled) {
+        if (state->motors[i].online && motor_ready_for_control(&state->motors[i])) {
             selected++;
         }
     }
@@ -1332,7 +1352,7 @@ static int console_move_zero(flash_state *state)
             float kd;
             float kp;
 
-            if (!state->motors[i].online || !state->motors[i].enabled) {
+            if (!state->motors[i].online || !motor_ready_for_control(&state->motors[i])) {
                 continue;
             }
 
@@ -1450,7 +1470,7 @@ static bool console_any_enabled(const flash_state *state)
     size_t i;
 
     for (i = 0u; i < state->config.entry_count; i++) {
-        if (state->motors[i].enabled) {
+        if (motor_may_be_enabled(&state->motors[i])) {
             return true;
         }
     }

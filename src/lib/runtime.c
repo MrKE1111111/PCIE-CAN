@@ -235,7 +235,9 @@ typedef struct
 typedef struct
 {
     bool online;
-    bool enabled;
+    _Atomic bool enabled;
+    _Atomic bool disable_unconfirmed;
+    _Atomic uint64_t last_enable_feedback_us;
     uint64_t last_reply_us;
     bxi_motor_reply last_reply;
     bool aux_valid[16];
@@ -253,6 +255,16 @@ typedef struct
     unsigned int timeout_count;
     char state_label[MOTOR_STATE_LEN];
 } motor_runtime;
+
+static bool motor_ready_for_control(const motor_runtime *runtime)
+{
+    return !runtime->disable_unconfirmed && runtime->enabled;
+}
+
+static bool motor_may_be_enabled(const motor_runtime *runtime)
+{
+    return runtime->disable_unconfirmed || runtime->enabled;
+}
 
 typedef struct
 {
@@ -1163,6 +1175,11 @@ static int can_rx_callback(void *arg, canfd_packet *msg)
                         motor_runtime_set_state(runtime, "motor");
                     }
                     motor_runtime_update_aux(&state->config, runtime, &reply);
+                    /* A legacy reply has no enable bit. For a special command
+                     * retry, only count MIT feedback, never boot/debug text. */
+                    if (!runtime->mit_aux_enabled || (reply.aux_valid &&
+                        reply.aux_payload_valid && reply.aux_id == 0x7u))
+                        runtime->last_enable_feedback_us = frame.monotonic_us;
                     runtime->rx_count++;
                     decoded_motor = true;
                     state->can_stats[msg->bus].decoded_motor_replies++;

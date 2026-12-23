@@ -16,6 +16,8 @@ static atomic_int old_reply_index = -1;
 static bool test_scale_frames;
 static atomic_int fail_index = -1;
 static atomic_int disabled_index = -1;
+static atomic_bool disable_faults;
+static atomic_int shoulder_millirad;
 /* 0: motor_id in byte0, 1: master_id, 2: mixed firmware in one group. */
 static atomic_int reply_id_mode;
 static atomic_int tx_count[MOTOR_MAP_MAX];
@@ -71,11 +73,12 @@ int canfd_send_packet(canfd_packet *packets, unsigned int count)
         if ((int)motor->index == atomic_load(&fail_index)) {
             return -1;
         }
-        if ((int)motor->index == atomic_load(&drop_index) || special) {
+        if ((int)motor->index == atomic_load(&drop_index)) {
             continue;
         }
         limits = limits_for_entry(fake_state, motor);
-        p = quantize(0.1, limits->p_min, limits->p_max, 16u);
+        double offset = motor->index == 15u ? atomic_load(&shoulder_millirad) / 1000.0 : 0.0;
+        p = quantize(0.1 + offset, limits->p_min, limits->p_max, 16u);
         v = quantize(0.0, limits->v_min, limits->v_max, 12u);
         t = quantize(0.0, limits->t_min, limits->t_max, 12u);
         frame.bus = motor->bus;
@@ -91,14 +94,38 @@ int canfd_send_packet(canfd_packet *packets, unsigned int count)
         frame.data[3] = v >> 4;
         frame.data[4] = ((v & 0xfu) << 4) | (t >> 8);
         frame.data[5] = t;
-        if ((int)motor->index == atomic_load(&disabled_index)) {
+        if ((int)motor->index == atomic_load(&disabled_index) ||
+            (special && atomic_load(&disable_count[motor->index]) >= 3)) {
             frame.data[6] = 0x70u; /* FSM AUX, enable bit clear. */
         }
         frame.monotonic_us = monotonic_time_us();
         if ((int)motor->index == atomic_load(&old_reply_index))
             frame.monotonic_us -= 200000u;
         frame.time_us = time_us();
-        frame_ring_push(&fake_state->frames, &frame);
+        if (special && atomic_load(&disable_faults)) {
+            switch (motor->index) {
+            case 15: continue; /* Only the shutdown zero torque frame has a reply. */
+            case 16: frame.monotonic_us -= 200000u; break;
+            case 17: frame.bus += 1u; break;
+            case 18: frame.data[6] = 0x70u; frame.data[7] = 0x10u; break;
+            case 19: return -1;
+            case 20: frame.can_id = 0x7f0u | motor->id; break;
+            case 21: /* Duplicates in only one legacy round must not suffice. */
+                if (atomic_load(&disable_count[21]) != 2) continue;
+                frame_ring_push(&fake_state->frames, &frame);
+                break;
+            }
+        }
+        if (special && !atomic_load(&disable_faults)) {
+            canfd_packet response = {0};
+            response.bus = frame.bus;
+            response.frame.can_id = frame.can_id;
+            response.frame.len = frame.len;
+            memcpy(response.frame.data, frame.data, frame.len);
+            CHECK(can_rx_callback(fake_state, &response) == 0);
+        } else {
+            frame_ring_push(&fake_state->frames, &frame);
+        }
     }
     return 0;
 }
@@ -126,6 +153,9 @@ static flash_state *fixture(void)
     atomic_store(&drop_index, -1);
     atomic_store(&fail_index, -1);
     atomic_store(&disabled_index, -1);
+    atomic_store(&old_reply_index, -1);
+    atomic_store(&disable_faults, false);
+    atomic_store(&shoulder_millirad, 0);
     atomic_store(&reply_id_mode, 2);
     stop_requested = 0;
     fake_state = state;
@@ -230,7 +260,8 @@ static void test_variable_count(size_t count, int id_mode)
     console_joint_stop(state);
     CHECK(phase_of(state) == JOINT_GROUP_STOPPED);
     for (size_t i = 0u; i < count; i++) {
-        CHECK(atomic_load(&disable_count[15u + i]) >= 1);
+        CHECK(atomic_load(&disable_count[15u + i]) >= 3);
+        CHECK(!motor_may_be_enabled(&state->motors[state->joint_group->members[i].slot]));
     }
     CHECK(atomic_load(&disable_count[14]) == 0);
     destroy_fixture(state);
@@ -811,6 +842,212 @@ static void test_scale_teach(void)
     destroy_fixture(state);
 }
 
+static void test_disable_confirmation(void)
+{
+    flash_state *state = fixture();
+    char *stop[] = {"joint_stop"};
+    char *teach[] = {"joint_scale_teach", "left_arm", "10"};
+    double delta[7] = {0};
+    for (unsigned int i = 15; i <= 21; ++i) {
+        size_t slot;
+        CHECK(console_motor_by_index(state, i, &slot));
+        state->motors[slot].mit_aux_enabled = i == 18;
+    }
+    CHECK(console_joint_submit(state, "config/joint_groups.csv", "left_arm", 7,
+                               delta, 30, true) == 0);
+    wait_phase(state, JOINT_GROUP_HOLDING);
+    atomic_store(&disable_faults, true);
+    CHECK(console_run_command(state, 1, stop) != 0);
+    CHECK(!strcmp(state->joint_group->reason, "disable_unconfirmed"));
+    for (size_t i = 0; i < 7; ++i) {
+        const motor_runtime *r = &state->motors[state->joint_group->members[i].slot];
+        CHECK(r->disable_unconfirmed && motor_may_be_enabled(r) && !motor_ready_for_control(r));
+        CHECK(atomic_load(&disable_count[15+i]) >= 3);
+    }
+    int before = atomic_load(&tx_count[15]);
+    CHECK(console_run_command(state, 3, teach) != 0);
+    CHECK(console_joint_submit(state, "config/joint_groups.csv", "left_arm", 7,
+                               delta, 30, true) != 0);
+    CHECK(atomic_load(&tx_count[15]) == before);
+    state->config.scan_timeout_ms = 1u;
+    char *retry[] = {"mit_disable_single", "15"};
+    CHECK(console_run_command(state, 2, retry) != 0);
+    size_t slot;
+    CHECK(console_motor_by_index(state, 15, &slot));
+    CHECK(state->motors[slot].disable_unconfirmed);
+    atomic_store(&disable_faults, false);
+    CHECK(console_run_command(state, 2, retry) == 0);
+    CHECK(!motor_may_be_enabled(&state->motors[slot]));
+    retry[1] = "18";
+    CHECK(console_run_command(state, 2, retry) == 0);
+    CHECK(console_motor_by_index(state, 18, &slot));
+    CHECK(!motor_may_be_enabled(&state->motors[slot]));
+    destroy_fixture(state);
+}
+
+static void wait_scale(flash_state *state, scale_phase phase, double command_n)
+{
+    joint_group_control *group = state->joint_group;
+    uint64_t end = monotonic_time_us() + 4000000u;
+    while (monotonic_time_us() < end) {
+        pthread_mutex_lock(&group->lock);
+        bool ready = group->scale_phase == phase && !group->pending &&
+                     fabs(group->scale_command_n - command_n) < 1e-9;
+        CHECK(group->phase != JOINT_GROUP_FAILED);
+        pthread_mutex_unlock(&group->lock);
+        if (ready) return;
+        usleep(1000);
+    }
+    console_joint_status(state);
+    CHECK(!"scale phase timeout");
+}
+
+static void test_scale_force(void)
+{
+    flash_state *state = fixture();
+    char *teach[] = {"joint_scale_teach", "left_arm", "1"};
+    char *approach[] = {"joint_scale_approach", "left_arm", "1000"};
+    char *force[] = {"joint_scale_force", "left_arm", "5"};
+    char *release[] = {"joint_scale_force_stop"};
+    char *stop[] = {"joint_stop"};
+    size_t slot;
+    for (size_t i = 0; i < state->config.entry_count; ++i) {
+        motor_runtime *r = &state->motors[i];
+        r->enabled = false;
+        r->last_reply_us = time_us();
+        r->last_reply.motor_id = state->config.entries[i].id;
+        r->last_reply.position = 0.1f;
+        r->mit_aux_enabled = false;
+    }
+    CHECK(console_run_command(state, 3, teach) == 0);
+    for (unsigned int i = 15; i <= 21; ++i) {
+        CHECK(console_motor_by_index(state, i, &slot));
+        state->motors[slot].enabled = true;
+    }
+    CHECK(console_motor_by_index(state, 14u, &slot));
+    state->motors[slot].enabled = true; /* Outside the group. */
+    CHECK(console_run_command(state, 3, approach) == 0);
+    wait_phase(state, JOINT_GROUP_HOLDING);
+    joint_group_control *group = state->joint_group;
+    CHECK(console_run_command(state, 3, force) == 0);
+    wait_scale(state, SCALE_PHASE_CONTACT, 0);
+    CHECK(console_run_command(state, 1, release) == 0);
+    wait_scale(state, SCALE_PHASE_RETRACT, 0);
+    wait_scale(state, SCALE_PHASE_APPROACH, 0);
+    wait_phase(state, JOINT_GROUP_HOLDING);
+
+    /* Measured q differs from the taught point. The real worker must never
+     * turn this offset or the accumulated approach integral into force. */
+    atomic_store(&shoulder_millirad, 5);
+    CHECK(console_run_command(state, 3, force) == 0);
+    wait_scale(state, SCALE_PHASE_FORCE, 5.0);
+    CHECK(console_run_command(state, 3, force) != 0);
+    double delta[7] = {0};
+    CHECK(console_joint_submit(state, "config/joint_groups.csv", "left_arm", 7,
+                               delta, 50, true) != 0);
+    usleep(100000);
+    joint_group_status sample[7];
+    pthread_mutex_lock(&group->lock);
+    CHECK(group->scale_phase == SCALE_PHASE_FORCE && group->scale_command_n == 5.0);
+    memcpy(sample, group->status, sizeof sample);
+    pthread_mutex_unlock(&group->lock);
+    CHECK(fabs(sample[0].target - sample[0].reply.position) > 0.003);
+    double q[ELF3_MODEL_JOINT_COUNT], gravity[7], jac[ARM_DYNAMICS_TCP_JACOBIAN_DIM];
+    memcpy(q, g_scale_teach.q_contact, sizeof q);
+    for (size_t i = 0; i < 7; ++i) q[15+i] = sample[i].reply.position;
+    char err[256];
+    arm_dynamics_t *model = NULL;
+    CHECK(!arm_dynamics_create(&model, console_scale_urdf_path(), elf3_model_pinocchio_joints,
+                                ELF3_MODEL_JOINT_COUNT, elf3_left_arm_pinocchio_joints,
+                                err, sizeof err));
+    CHECK(!arm_dynamics_compute_gravity(model, q, ELF3_MODEL_JOINT_COUNT, gravity, err, sizeof err));
+    CHECK(!arm_dynamics_compute_tcp_jacobian(model, q, ELF3_MODEL_JOINT_COUNT, jac, err, sizeof err));
+    arm_dynamics_destroy(model);
+    for (size_t i = 0; i < 7; ++i) {
+        double expected = gravity[i] - 5.0 * jac[14+i] - scale_damping[i] * sample[i].reply.velocity;
+        CHECK(fabs(sample[i].torque - expected) < 1e-5 && sample[i].target_velocity == 0.0);
+    }
+    CHECK(console_run_command(state, 1, release) == 0);
+    usleep(60000);
+    pthread_mutex_lock(&group->lock);
+    CHECK(group->scale_phase == SCALE_PHASE_UNLOAD &&
+          group->scale_command_n > 0.0 && group->scale_command_n < 5.0);
+    pthread_mutex_unlock(&group->lock);
+    wait_scale(state, SCALE_PHASE_RETRACT, 0);
+    wait_scale(state, SCALE_PHASE_APPROACH, 0);
+    wait_phase(state, JOINT_GROUP_HOLDING);
+    CHECK(console_run_command(state, 3, force) == 0);
+    wait_scale(state, SCALE_PHASE_FORCE, 5.0);
+    atomic_store(&shoulder_millirad, 100);
+    wait_scale(state, SCALE_PHASE_GUARD, 0);
+    CHECK(console_run_command(state, 3, force) != 0);
+    pthread_mutex_lock(&group->lock);
+    CHECK(group->reason[0] != '\0');
+    pthread_mutex_unlock(&group->lock);
+    CHECK(console_run_command(state, 1, release) == 0);
+    wait_scale(state, SCALE_PHASE_RETRACT, 0);
+    wait_scale(state, SCALE_PHASE_APPROACH, 0);
+    wait_phase(state, JOINT_GROUP_HOLDING);
+    CHECK(console_run_command(state, 1, stop) == 0);
+    CHECK(group->scale_phase == SCALE_PHASE_NONE && group->scale_command_n == 0.0);
+    for (size_t i = 0; i < 7; ++i) {
+        CHECK(!motor_may_be_enabled(&state->motors[group->members[i].slot]));
+        CHECK(group->status[i].torque == 0.0);
+    }
+    CHECK(state->motors[slot].enabled && !atomic_load(&disable_count[14]));
+    atomic_store(&shoulder_millirad, 0);
+    CHECK(console_run_command(state, 3, teach) == 0);
+    g_scale_teach.valid = false;
+    destroy_fixture(state);
+}
+
+static void test_scale_limits_and_rejection(void)
+{
+    flash_state *state = fixture();
+    joint_group_control *group = console_joint_load_group(state, "config/joint_groups.csv", "left_arm");
+    CHECK(group);
+    double tcp[3] = {0};
+    joint_group_member *joint = &group->members[0];
+    CHECK(!console_scale_guard(group, tcp));
+    tcp[2] = -SCALE_MAX_SINK_M - 0.001;
+    CHECK(!strcmp(console_scale_guard(group, tcp), "tcp_below_taught_point"));
+    tcp[2] = 0.0;
+    tcp[1] = SCALE_MAX_OFFSET_M + 0.001;
+    CHECK(!strcmp(console_scale_guard(group, tcp), "tcp_lateral_offset"));
+    tcp[1] = 0.0;
+    joint->reply.velocity = 0.6;
+    CHECK(!strcmp(console_scale_guard(group, tcp), "scale_joint_speed"));
+    joint->integral = 8.0;
+    CHECK(!console_scale_torque(joint, 0, 1.0, 2.0));
+    CHECK(joint->integral == 0.0 && fabs(joint->torque - (3.0 - scale_damping[0]*0.6)) < 1e-5);
+    CHECK(console_scale_torque(joint, 0, 1000, 0) != 0);
+    CHECK(console_scale_torque(joint, 0, NAN, 0) != 0);
+    group->phase = JOINT_GROUP_HOLDING;
+    group->scale_phase = SCALE_PHASE_APPROACH;
+    group->scale_force_n = 5;
+    group->pending = group->scale_force_pending = true;
+    CHECK(console_joint_prepare_trajectory(group) == 1);
+    CHECK(!group->pending && !group->scale_force_pending && !group->scale_force_n);
+    uint64_t start = 1;
+    CHECK(!console_scale_step(group, 10000000, &start));
+    CHECK(group->scale_phase == SCALE_PHASE_APPROACH);
+    group->scale_phase = SCALE_PHASE_FORCE;
+    group->scale_ramp_us = start;
+    group->scale_force_n = 5;
+    CHECK(!console_scale_step(group, start + 3600000000ULL, &start));
+    CHECK(group->scale_command_n == 5.0 && group->scale_phase == SCALE_PHASE_FORCE);
+    group->scale_stop_requested = true;
+    CHECK(!console_scale_step(group, 3600000100ULL, &start));
+    CHECK(group->scale_phase == SCALE_PHASE_UNLOAD);
+    CHECK(!console_scale_step(group, 3600000100ULL + SCALE_UNLOAD_US, &start));
+    CHECK(group->scale_phase == SCALE_PHASE_BRAKE && group->scale_command_n == 0.0);
+    joint->reply.velocity = 0.0;
+    CHECK(!console_scale_step(group, start + 1000u, &start));
+    CHECK(group->scale_phase == SCALE_PHASE_RETRACT);
+    console_joint_free(group);
+    destroy_fixture(state);
+}
+
 int main(void)
 {
     const size_t counts[] = {1u, 3u, 7u, 11u};
@@ -821,6 +1058,9 @@ int main(void)
     unsetenv("BXI_HW_MLOCK");
 
     test_scale_teach();
+    test_disable_confirmation();
+    test_scale_limits_and_rejection();
+    test_scale_force();
     test_reply_id_formats();
     test_captured_replies();
     test_preflight();

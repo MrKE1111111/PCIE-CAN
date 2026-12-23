@@ -1,5 +1,5 @@
 /* Generic joint-group execution. Included by main.c after control.c.
- * Reuses console_control_torque() unchanged; group size comes from CSV.
+ * Position trajectories use console_control_torque(); scale force bypasses it.
  */
 #include "joint_trajectory.h"
 #include "joint_cycle.h"
@@ -17,6 +17,17 @@
 #define SCALE_DEFAULT_LIFT_MM 30.0
 #define SCALE_CONTACT_DURATION_MS 1000u
 #define SCALE_MAX_FORCE_N 100.0
+#define SCALE_RAMP_US 500000u
+#define SCALE_UNLOAD_US 250000u
+#define SCALE_MAX_SINK_M 0.010
+#define SCALE_MAX_OFFSET_M 0.015
+#define SCALE_MAX_SPEED_RAD_S 0.5
+
+/* Initial viscous damping in N m s/rad, indices 15..21. Independent of
+ * position/velocity controller gains. No position spring in force mode. */
+static const double scale_damping[ARM_DYNAMICS_CONTROLLED_JOINTS] = {
+    2.5, 2.0, 2.0, 2.5, 1.0, 1.0, 1.0
+};
 
 static const char *const elf3_model_pinocchio_joints[ELF3_MODEL_JOINT_COUNT] = {
     "waist_y_joint", "waist_x_joint", "waist_z_joint",
@@ -67,6 +78,9 @@ typedef enum
     SCALE_PHASE_APPROACH,
     SCALE_PHASE_CONTACT,
     SCALE_PHASE_FORCE,
+    SCALE_PHASE_UNLOAD,
+    SCALE_PHASE_GUARD,
+    SCALE_PHASE_BRAKE,
     SCALE_PHASE_RETRACT,
 } scale_phase;
 
@@ -98,6 +112,8 @@ typedef struct
     console_control_config control;
     double tracking_error_max;
     bool aux_enabled;
+    uint64_t disable_sent_us;
+    unsigned int disable_replies;
     bxi_motor_reply reply;
     uint64_t feedback_us;
     uint64_t integrated_us;
@@ -189,9 +205,12 @@ typedef struct joint_group_control
     bool scale_enabled;
     scale_phase scale_phase;
     bool scale_force_pending;
-    bool scale_force_active;
-    bool scale_retracting;
+    bool scale_stop_requested;
     double scale_force_n;
+    double scale_command_n;
+    double scale_release_n;
+    uint64_t scale_ramp_us;
+    double scale_tcp[3];
     double scale_contact[ARM_DYNAMICS_CONTROLLED_JOINTS];
     double scale_approach[ARM_DYNAMICS_CONTROLLED_JOINTS];
 } joint_group_control;
@@ -270,6 +289,9 @@ static const char *console_scale_phase_name(scale_phase phase)
     case SCALE_PHASE_APPROACH: return "approach";
     case SCALE_PHASE_CONTACT: return "contact";
     case SCALE_PHASE_FORCE: return "force";
+    case SCALE_PHASE_UNLOAD: return "unload";
+    case SCALE_PHASE_GUARD: return "guard_hold";
+    case SCALE_PHASE_BRAKE: return "brake";
     case SCALE_PHASE_RETRACT: return "retract";
     default: return "none";
     }
@@ -543,8 +565,17 @@ static bool console_joint_fresh(const joint_group_control *group, uint64_t now)
     return true;
 }
 
-/* Shared execution boundary for relative requests and future absolute IK/FK
- * targets. q_A is captured from fresh group feedback, not from old references. */
+/* A refused descent must leave the previous hold disarmed. Lock held. */
+static void console_joint_reject_request(joint_group_control *group)
+{
+    group->pending = false;
+    group->scale_force_pending = false;
+    group->scale_force_n = 0.0;
+    group->scale_stop_requested = false;
+    joint_fourier_profile_free(&group->request_profile);
+}
+
+/* q_A is captured from fresh group feedback, not from old references. */
 static int console_joint_prepare_trajectory(joint_group_control *group)
 {
     size_t bad_joint;
@@ -558,10 +589,14 @@ static int console_joint_prepare_trajectory(joint_group_control *group)
         pthread_mutex_unlock(&group->lock);
         return 0;
     }
+    if (group->scale_force_pending && group->scale_stop_requested) {
+        console_joint_reject_request(group);
+        pthread_mutex_unlock(&group->lock);
+        return 1; /* Cancel before the first descent sample. */
+    }
     for (size_t i = 0u; i < group->count; i++) {
         if (fabs(group->members[i].reply.velocity) > 0.1) {
-            group->pending = false;
-            joint_fourier_profile_free(&group->request_profile);
+            console_joint_reject_request(group);
             pthread_mutex_unlock(&group->lock);
             fprintf(stderr, "joint_move: rejected; index=%02u is not stationary\n",
                     group->members[i].motor.index);
@@ -605,13 +640,17 @@ static int console_joint_prepare_trajectory(joint_group_control *group)
     } else if (ret != 0 && !group->request_cycling && !group->request_fourier) {
         bad_joint = group->count;
     }
-    group->pending = false;
     if (ret != 0) {
-        joint_fourier_profile_free(&group->request_profile);
+        console_joint_reject_request(group);
         pthread_mutex_unlock(&group->lock);
         fprintf(stderr, "joint_move: rejected; position or speed/acceleration envelope exceeds limits, member=%zu\n",
                 bad_joint);
         return 1;
+    }
+    group->pending = false;
+    if (group->scale_force_pending) {
+        group->scale_force_pending = false;
+        group->scale_phase = SCALE_PHASE_CONTACT;
     }
     memcpy(group->start, group->candidate_start, group->count * sizeof(*group->start));
     memcpy(group->target, group->candidate_target, group->count * sizeof(*group->target));
@@ -693,7 +732,10 @@ static void console_joint_log_feedback(joint_group_control *group, uint64_t now,
         .phase = valid ? console_joint_phase_name(group->phase) : "failed",
         .stage = "point", .valid = valid,
     };
-    if (group->cycling) {
+    if (group->scale_enabled) {
+        context.mode = "scale";
+        context.stage = console_scale_phase_name(group->scale_phase);
+    } else if (group->cycling) {
         context.stage = group->cycle_info.stage == JOINT_CYCLE_APPROACH ? "approach_first" :
             (group->cycle_info.stage == JOINT_CYCLE_TO_SECOND ? "to_second" : "to_first");
         context.completed_cycles = group->cycle_info.completed_cycles;
@@ -728,6 +770,228 @@ static void console_joint_log_feedback(joint_group_control *group, uint64_t now,
     if (joint_feedback_csv_record(group->name, group->count, &context, group->telemetry)) {
         for (size_t i = 0; i < group->count; i++) group->members[i].logged_feedback_us = group->members[i].feedback_us;
     }
+}
+
+/* Only the worker changes phases. The console queues a descent or requests a
+ * stop. A completed approach alone must never arm the force controller. */
+static void console_scale_reset_controller(joint_group_control *group)
+{
+    for (size_t i = 0; i < group->count; ++i) {
+        joint_group_member *joint = &group->members[i];
+        joint->integral = 0.0;
+        joint->target_velocity = 0.0;
+        joint->integrated_us = 0u; /* Recompute even if there is no new frame this tick. */
+    }
+}
+
+static bool console_scale_stationary(const joint_group_control *group)
+{
+    for (size_t i = 0; i < group->count; ++i)
+        if (fabs(group->members[i].reply.velocity) > 0.1) return false;
+    return true;
+}
+
+/* Lock held. Discard the previous descent/force reference on exit. Hold the
+ * measured pose while braking, then plan a fresh rest-to-rest quintic. */
+static int console_scale_plan_exit(joint_group_control *group, scale_phase phase,
+                                    uint64_t now, uint64_t *trajectory_us)
+{
+    double duration_s = SCALE_CONTACT_DURATION_MS / 1000.0;
+    size_t bad;
+    for (size_t i = 0; i < group->count; ++i) {
+        const double q = group->members[i].reply.position;
+        const double goal = phase == SCALE_PHASE_RETRACT ? group->scale_approach[i] : q;
+        const double distance = fabs(goal - q);
+        group->start[i] = q;
+        group->target[i] = goal;
+        /* Leave margin for rounding at the analytic peak limits. */
+        duration_s = fmax(duration_s, 1.88 * distance / group->limits[i].velocity_max);
+        duration_s = fmax(duration_s, sqrt(5.78 * distance / group->limits[i].acceleration_max));
+    }
+    if (duration_s > CONSOLE_CONTROL_MAX_DURATION_MS / 1000.0 ||
+        joint_trajectory_init(&group->trajectory, group->count, group->start,
+                              group->target, duration_s, group->limits, &bad) != 0)
+        return -1;
+    console_scale_reset_controller(group);
+    if (group->scale_phase == SCALE_PHASE_GUARD) group->reason[0] = '\0';
+    group->scale_phase = phase;
+    group->scale_command_n = group->scale_force_n = 0.0;
+    group->phase = phase == SCALE_PHASE_GUARD ? JOINT_GROUP_HOLDING : JOINT_GROUP_MOVING;
+    group->trajectory_id++;
+    *trajectory_us = now;
+    return 0;
+}
+
+static double console_scale_ramp(uint64_t elapsed_us, uint64_t duration_us)
+{
+    const double s = fmin(1.0, (double)elapsed_us / duration_us);
+    return s * s * (3.0 - 2.0 * s);
+}
+
+static int console_scale_step(joint_group_control *group, uint64_t now,
+                               uint64_t *trajectory_us)
+{
+    int result = 0;
+    bool exit_force = false;
+    pthread_mutex_lock(&group->lock);
+    const double elapsed_s = (now - *trajectory_us) / 1e6;
+    const bool arrived = elapsed_s >= group->trajectory.duration_s;
+    /* A command can be queued between prepare_trajectory and this call. */
+    if (group->scale_stop_requested && !group->scale_force_pending) {
+        group->scale_stop_requested = false;
+        if (group->scale_phase == SCALE_PHASE_FORCE && group->scale_command_n > 0.0) {
+            group->scale_phase = SCALE_PHASE_UNLOAD;
+            group->scale_release_n = group->scale_command_n;
+            group->scale_ramp_us = now;
+            group->scale_force_n = 0.0;
+        } else {
+            exit_force = true;
+        }
+    }
+    if (!exit_force && group->scale_phase == SCALE_PHASE_CONTACT && arrived) {
+        console_scale_reset_controller(group);
+        group->scale_phase = SCALE_PHASE_FORCE;
+        group->scale_ramp_us = now;
+    }
+    if (group->scale_phase == SCALE_PHASE_FORCE) {
+        group->scale_command_n = group->scale_force_n *
+            console_scale_ramp(now - group->scale_ramp_us, SCALE_RAMP_US);
+    } else if (group->scale_phase == SCALE_PHASE_UNLOAD) {
+        group->scale_command_n = group->scale_release_n *
+            (1.0 - console_scale_ramp(now - group->scale_ramp_us, SCALE_UNLOAD_US));
+        exit_force = now - group->scale_ramp_us >= SCALE_UNLOAD_US;
+    } else if (group->scale_phase == SCALE_PHASE_BRAKE) {
+        if (console_scale_stationary(group)) exit_force = true;
+        else if (arrived) result = -1;
+    } else if (group->scale_phase == SCALE_PHASE_RETRACT && arrived) {
+        group->scale_phase = SCALE_PHASE_APPROACH;
+    }
+    if (exit_force) {
+        result = console_scale_plan_exit(group, console_scale_stationary(group) ?
+            SCALE_PHASE_RETRACT : SCALE_PHASE_BRAKE, now, trajectory_us);
+    }
+    pthread_mutex_unlock(&group->lock);
+    return result;
+}
+
+/* An uninstrumented scale cannot confirm contact. Bound free motion relative
+ * to the taught TCP, including drift during unloading. This is a trip check,
+ * not a position term in the commanded force. */
+static const char *console_scale_guard(const joint_group_control *group, const double p[3])
+{
+    const double dz = p[2] - group->scale_tcp[2];
+    const double xy = hypot(p[0] - group->scale_tcp[0], p[1] - group->scale_tcp[1]);
+    if (!isfinite(dz) || !isfinite(xy)) return "invalid_tcp";
+    if (dz < -SCALE_MAX_SINK_M) return "tcp_below_taught_point";
+    if (dz > SCALE_MAX_OFFSET_M) return "tcp_above_taught_point";
+    if (xy > SCALE_MAX_OFFSET_M) return "tcp_lateral_offset";
+    for (size_t i = 0; i < group->count; i++) {
+        const joint_group_member *joint = &group->members[i];
+        if (fabs(joint->reply.velocity) > fmin(SCALE_MAX_SPEED_RAD_S,
+                                               joint->motion_limit.velocity_max))
+            return "scale_joint_speed";
+    }
+    return NULL;
+}
+
+static int console_scale_torque(joint_group_member *joint, size_t i,
+                                 double gravity, double force)
+{
+    const double total = gravity + force - scale_damping[i] * joint->reply.velocity;
+    const double limit = fmin(joint->control.max_torque,
+                              fmin(-joint->wire_limits.t_min, joint->wire_limits.t_max));
+    if (!isfinite(total) || fabs(total) > limit) return -1;
+    joint->torque = (float)total;
+    joint->target_velocity = 0.0;
+    joint->integral = 0.0;
+    return 0;
+}
+
+/* A queued TX is not evidence of a state change. First stop every member,
+ * then let the last ordinary MIT replies expire before polling only DISABLE.
+ * AUX reports the FSM bit. NTC has no command echo or enable bit, so infer
+ * software state only after replies in two separate disable-only rounds. */
+static bool console_joint_disabled(const joint_group_member *joint)
+{
+    return joint->disable_replies >= (joint->aux_enabled ? 1u : 2u);
+}
+
+static void console_joint_collect_disable(joint_group_control *group, uint64_t deadline)
+{
+    rx_can_frame frame;
+    for (size_t n = 0; n < FRAME_RING_SIZE &&
+         frame_ring_pop(&group->state->frames, &frame, 0u); ++n) {
+        if (frame.len != BXI_MOTOR_MIT_LEN || frame.monotonic_us >= deadline) continue;
+        for (size_t i = 0; i < group->count; ++i) {
+            joint_group_member *joint = &group->members[i];
+            if (!joint->disable_sent_us || frame.monotonic_us < joint->disable_sent_us ||
+                frame.bus != joint->motor.bus || !mit_reply_frame_matches(&frame, joint->motor.id))
+                continue;
+            bxi_motor_reply reply;
+            int ret = joint->aux_enabled ?
+                bxi_motor_unpack_reply(frame.data, frame.len, &joint->wire_limits, &reply) :
+                bxi_motor_unpack_reply_legacy_ntc(frame.data, frame.len, &joint->wire_limits, &reply);
+            if (ret || !isfinite(reply.position) || !isfinite(reply.velocity) ||
+                !isfinite(reply.torque)) break;
+            if (!joint->aux_enabled) {
+                ++joint->disable_replies;
+                joint->disable_sent_us = 0u; /* Ignore duplicates in this round. */
+            } else if (reply.aux_valid && reply.aux_payload_valid && reply.aux_id == 0x7u) {
+                joint->disable_replies = (reply.aux_payload & (1u << 4)) ? 0u : 1u;
+            }
+            break;
+        }
+    }
+}
+
+static bool console_joint_disable_group(joint_group_control *group)
+{
+    for (size_t i = 0; i < group->count; ++i) {
+        group->members[i].disable_replies = 0u;
+        for (unsigned int retry = 0; retry < 3u; ++retry)
+            if (console_joint_send(group, i, true) == 0) break;
+    }
+    /* SIGINT must not bypass the shutdown sequence. */
+    const uint64_t drain_until = monotonic_time_us() + CONSOLE_CONTROL_FEEDBACK_TIMEOUT_US;
+    struct timespec drain = {(time_t)(drain_until / 1000000u),
+                             (long)(drain_until % 1000000u) * 1000L};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &drain, NULL) == EINTR) {}
+    frame_ring_clear(&group->state->frames);
+    for (unsigned int round = 0; round < 16u; ++round) {
+        bool pending = false;
+        for (size_t i = 0; i < group->count; ++i) {
+            joint_group_member *joint = &group->members[i];
+            if (console_joint_disabled(joint)) continue;
+            pending = true;
+            joint->disable_sent_us = monotonic_time_us();
+            if (console_joint_send(group, i, true) != 0) joint->disable_sent_us = 0u;
+        }
+        if (!pending) break;
+        const uint64_t deadline = monotonic_time_us() + 3000u;
+        usleep(3000u);
+        console_joint_collect_disable(group, deadline);
+    }
+    size_t legacy = 0, fsm = 0;
+    for (size_t i = 0; i < group->count; ++i) {
+        const joint_group_member *joint = &group->members[i];
+        motor_runtime *runtime = &group->state->motors[joint->slot];
+        /* The RX callback owns the AUX enable bit. Never overwrite a newer
+         * enabled FSM with an earlier disabled frame from the ring. */
+        if (!console_joint_disabled(joint) || (joint->aux_enabled && runtime->enabled)) {
+            runtime->disable_unconfirmed = true;
+            fprintf(stderr, "joint_stop: disable unconfirmed index=%02u bus=%u id=%u (%s)\n",
+                    joint->motor.index, joint->motor.bus, joint->motor.id,
+                    joint->aux_enabled ? "no disabled FSM" : "missing legacy MIT replies");
+            continue;
+        }
+        if (!joint->aux_enabled) runtime->enabled = false;
+        runtime->disable_unconfirmed = false;
+        if (joint->aux_enabled) ++fsm;
+        else ++legacy;
+    }
+    fprintf(stderr, "joint_stop: disabled by FSM=%zu, inferred from legacy MIT replies=%zu, "
+            "unconfirmed=%zu\n", fsm, legacy, group->count - fsm - legacy);
+    return fsm + legacy == group->count;
 }
 
 static void *console_joint_worker(void *argument)
@@ -820,12 +1084,17 @@ static void *console_joint_worker(void *argument)
                 trajectory_us = now;
             }
             acquired = true;
+            if (group->scale_enabled && console_scale_step(group, now, &trajectory_us) != 0) {
+                console_joint_reason(group, "scale_brake_or_retract_failed");
+                failed = true;
+                break;
+            }
             double elapsed_s = (now - trajectory_us) / 1000000.0;
             double gravity_torque[ARM_DYNAMICS_CONTROLLED_JOINTS] = {0.0};
             double scale_force_torque[ARM_DYNAMICS_CONTROLLED_JOINTS] = {0.0};
             double model_q[ELF3_MODEL_JOINT_COUNT] = {0.0};
-            bool scale_force_active = false;
-            double scale_force_n = 0.0;
+            bool scale_force_active = group->scale_phase == SCALE_PHASE_FORCE ||
+                                      group->scale_phase == SCALE_PHASE_UNLOAD;
             int sample_result;
             if (group->fourier_active) {
                 joint_fourier_sample_info info;
@@ -859,16 +1128,21 @@ static void *console_joint_worker(void *argument)
                 elapsed_s >= group->trajectory.duration_s) {
                 pthread_mutex_lock(&group->lock);
                 group->phase = JOINT_GROUP_HOLDING;
-                if (group->scale_force_pending) {
-                    group->scale_force_pending = false;
-                    group->scale_force_active = true;
-                    group->scale_phase = SCALE_PHASE_FORCE;
-                } else if (group->scale_retracting) {
-                    group->scale_retracting = false;
-                    group->scale_phase = SCALE_PHASE_APPROACH;
-                }
                 pthread_mutex_unlock(&group->lock);
             }
+            /* Enforce the original hard limits before any guard can rebase the target. */
+            for (size_t i = 0; i < group->count; ++i) {
+                const joint_group_member *joint = &group->members[i];
+                if (joint->reply.position < joint->motion_limit.position_min ||
+                    joint->reply.position > joint->motion_limit.position_max ||
+                    fabs(group->position[i] - joint->reply.position) > joint->tracking_error_max) {
+                    console_joint_reason(group, "position_or_tracking_limit index=%02u",
+                                         joint->motor.index);
+                    failed = true;
+                    break;
+                }
+            }
+            if (failed) break;
             if (group->pinocchio_gravity) {
                 char dynamics_error[256] = {0};
                 for (size_t i = 0u; i < group->model_q_count; ++i) {
@@ -898,13 +1172,34 @@ static void *console_joint_worker(void *argument)
                     failed = true;
                     break;
                 }
-                pthread_mutex_lock(&group->lock);
-                scale_force_active = group->scale_enabled &&
-                                     group->scale_force_active;
-                scale_force_n = group->scale_force_n;
-                pthread_mutex_unlock(&group->lock);
                 if (scale_force_active) {
-                    const double force_xyz[3] = {0.0, 0.0, -scale_force_n};
+                    double tcp[3], rotation[9];
+                    if (arm_dynamics_compute_tcp_pose(group->dynamics, model_q,
+                            group->model_q_count, tcp, rotation, dynamics_error,
+                            sizeof(dynamics_error)) != 0) {
+                        console_joint_reason(group, "Pinocchio TCP pose: %s", dynamics_error);
+                        failed = true;
+                        break;
+                    }
+                    const char *trip = console_scale_guard(group, tcp);
+                    if (trip) {
+                        pthread_mutex_lock(&group->lock);
+                        int result = console_scale_plan_exit(group, SCALE_PHASE_GUARD,
+                                                             now, &trajectory_us);
+                        snprintf(group->reason, sizeof group->reason, "%s", trip);
+                        pthread_mutex_unlock(&group->lock);
+                        if (result || joint_trajectory_sample(&group->trajectory, 0.0,
+                                group->position, group->velocity, group->acceleration)) {
+                            console_joint_reason(group, "scale_guard_hold_failed");
+                            failed = true;
+                            break;
+                        }
+                        scale_force_active = false;
+                        fprintf(stderr, "joint_scale: %s, force cancelled, holding measured pose\n", trip);
+                    }
+                }
+                if (scale_force_active) {
+                    const double force_xyz[3] = {0.0, 0.0, -group->scale_command_n};
                     if (arm_dynamics_compute_tcp_force_torque(
                             group->dynamics, model_q, group->model_q_count,
                             force_xyz, scale_force_torque, dynamics_error,
@@ -922,28 +1217,28 @@ static void *console_joint_worker(void *argument)
                 double error = group->position[i] - joint->reply.position;
                 double dt;
 
-                if (joint->reply.position < joint->motion_limit.position_min ||
-                    joint->reply.position > joint->motion_limit.position_max ||
-                    fabs(error) > joint->tracking_error_max) {
-                    console_joint_reason(group, "position_or_tracking_limit index=%02u",
-                             joint->motor.index);
-                    failed = true;
-                    break;
-                }
-                if (joint->feedback_us == joint->integrated_us) {
+                if (!scale_force_active && joint->feedback_us == joint->integrated_us) {
                     continue;
                 }
                 dt = joint->integrated_us == 0u ? 0.0 :
                      (joint->feedback_us - joint->integrated_us) / 1000000.0;
-                joint->torque = console_control_torque(&joint->control, &joint->reply,
-                    group->position[i], group->velocity[i], dt,
-                    &joint->integral, &joint->target_velocity);
-                if (group->pinocchio_gravity) {
-                    const double wire_limit = fmin(-joint->wire_limits.t_min,
-                                                   joint->wire_limits.t_max);
-                    const double total = (double)joint->torque + gravity_torque[i] +
-                                         scale_force_torque[i];
-                    joint->torque = (float)fmin(fmax(total, -wire_limit), wire_limit);
+                if (scale_force_active) {
+                    if (console_scale_torque(joint, i, gravity_torque[i], scale_force_torque[i])) {
+                        console_joint_reason(group, "scale_torque_limit index=%02u",
+                                             joint->motor.index);
+                        failed = true;
+                        break;
+                    }
+                } else {
+                    joint->torque = console_control_torque(&joint->control, &joint->reply,
+                        group->position[i], group->velocity[i], dt,
+                        &joint->integral, &joint->target_velocity);
+                    if (group->pinocchio_gravity) {
+                        const double wire_limit = fmin(-joint->wire_limits.t_min,
+                                                       joint->wire_limits.t_max);
+                        const double total = (double)joint->torque + gravity_torque[i];
+                        joint->torque = (float)fmin(fmax(total, -wire_limit), wire_limit);
+                    }
                 }
                 group->telemetry[i].control_updated = true;
                 group->telemetry[i].control_dt_us = (uint64_t)llround(dt * 1000000.0);
@@ -990,27 +1285,25 @@ static void *console_joint_worker(void *argument)
             failed = true;
         }
     }
-    for (size_t i = 0u; i < group->count; i++) {
-        bool sent = false;
-
-        for (unsigned int attempt = 0u; attempt < 3u && !sent; attempt++) {
-            sent = console_joint_send(group, i, true) == 0;
-        }
-        if (!sent) {
-            failed = true;
-            console_joint_reason(group, "disable_send_error index=%02u",
-                     group->members[i].motor.index);
-        }
-    }
+    bool disabled = console_joint_disable_group(group);
+    if (!disabled) failed = true;
     pthread_mutex_lock(&group->lock);
+    group->scale_phase = SCALE_PHASE_NONE;
+    group->scale_force_pending = group->scale_stop_requested = false;
+    group->scale_command_n = group->scale_force_n = 0.0;
+    for (size_t i = 0; i < group->count; ++i) {
+        group->status[i].torque = 0.0;
+        group->status[i].target_velocity = 0.0;
+    }
     group->phase = failed ? JOINT_GROUP_FAILED : JOINT_GROUP_STOPPED;
     if (group->reason[0] == '\0') {
         snprintf(group->reason, sizeof(group->reason), "%s",
+                 !disabled ? "disable_unconfirmed" :
                  failed ? "shutdown_send_error" : (stop_requested ? "interrupted" : "requested_stop"));
     }
     group->active = false;
     pthread_mutex_unlock(&group->lock);
-    fprintf(stderr, "\njoint_move: group=%s %s reason=%s; disable frames sent to selected joints\n",
+    fprintf(stderr, "\njoint_move: group=%s %s reason=%s\n",
             group->name, failed ? "failed" : "stopped", group->reason);
     return NULL;
 }
@@ -1027,8 +1320,6 @@ static void console_joint_stop(flash_state *state)
         group->joined = true;
         state->show_can_output = group->previous_can_output;
         state->show_motor_input = group->previous_motor_input;
-        /* Do not claim disabled solely because a TX succeeded. Firmware AUX
-         * feedback remains the authority; power_off can retry conservatively. */
     }
 }
 
@@ -1135,7 +1426,7 @@ static int console_joint_submit_extended(flash_state *state, const char *config_
     if (console_joint_active(state)) {
         if (console_joint_read_fourier(group, fourier, &profile) != 0) return -1;
         pthread_mutex_lock(&group->lock);
-        if (group->phase != JOINT_GROUP_HOLDING || group->pending ||
+        if (group->phase != JOINT_GROUP_HOLDING || group->pending || group->scale_enabled ||
             strcmp(group->name, name) != 0) {
             pthread_mutex_unlock(&group->lock);
             joint_fourier_profile_free(&profile);
@@ -1184,6 +1475,7 @@ static int console_joint_submit_extended(flash_state *state, const char *config_
         }
         group->scale_enabled = true;
         group->scale_phase = SCALE_PHASE_APPROACH;
+        memcpy(group->scale_tcp, g_scale_teach.tcp_position, sizeof(group->scale_tcp));
         memcpy(group->scale_contact, g_scale_teach.q_contact + 15u,
                sizeof(group->scale_contact));
         memcpy(group->scale_approach, g_scale_teach.q_approach,
@@ -1212,7 +1504,7 @@ static int console_joint_submit_extended(flash_state *state, const char *config_
         joint_group_member *joint = &group->members[i];
         motor_runtime *runtime = &state->motors[joint->slot];
 
-        if (!runtime->online || !runtime->enabled) {
+        if (!runtime->online || !motor_ready_for_control(runtime)) {
             fprintf(stderr, "joint_move: index=%02u must be online and enabled\n", joint->motor.index);
             console_joint_free(group);
             return -1;
@@ -1312,7 +1604,7 @@ static void console_joint_status(const flash_state *state)
     bool fourier_active;
     bool scale_enabled;
     scale_phase scale_phase_snapshot;
-    bool scale_force_active;
+    double scale_command_n;
     double scale_force_n;
     size_t harmonics;
     double period_s, ramp_s;
@@ -1351,7 +1643,7 @@ static void console_joint_status(const flash_state *state)
     fourier_info = group->fourier_info;
     scale_enabled = group->scale_enabled;
     scale_phase_snapshot = group->scale_phase;
-    scale_force_active = group->scale_force_active;
+    scale_command_n = group->scale_command_n;
     scale_force_n = group->scale_force_n;
     snprintf(reason, sizeof(reason), "%s", group->reason);
     pthread_mutex_unlock(&group->lock);
@@ -1381,9 +1673,13 @@ static void console_joint_status(const flash_state *state)
                (unsigned long long)fourier_info.completed_periods, (unsigned long long)repetitions);
     }
     if (scale_enabled) {
-        printf("joint_scale: phase=%s force_active=%s force_N=%.3f\n",
+        printf("joint_scale: phase=%s force_active=%s target_N=%.3f command_N=%.3f (open loop)\n",
                console_scale_phase_name(scale_phase_snapshot),
-               scale_force_active ? "yes" : "no", scale_force_n);
+               (scale_phase_snapshot == SCALE_PHASE_FORCE ||
+                scale_phase_snapshot == SCALE_PHASE_UNLOAD) ? "yes" : "no",
+               scale_force_n, scale_command_n);
+        if (scale_phase_snapshot == SCALE_PHASE_GUARD)
+            printf("  Check arm and scale clearance before joint_scale_force_stop to retract.\n");
     }
     printf("\n  Position [rad]\n");
     printf("%-6s %13s %13s %13s %13s\n", "index", "qA_rad", "qB_rad", "target_rad", "pos_rad");
@@ -1533,10 +1829,10 @@ static int console_scale_capture(joint_group_control *group, double *q_model)
     for (size_t i = 0; i < group->count; ++i) {
         joint_group_member *joint = &group->members[i];
         const motor_runtime *runtime = &state->motors[joint->slot];
-        if (joint->motor.index != 15u + i || runtime->enabled) {
+        if (joint->motor.index != 15u + i || motor_may_be_enabled(runtime)) {
             fprintf(stderr, "joint_scale_teach: expected disabled left_arm in order 15..21, "
-                    "index=%02u enabled=%d; support arm before disabling\n",
-                    joint->motor.index, runtime->enabled);
+                    "index=%02u enabled=%d disable_unconfirmed=%d; support arm before disabling\n",
+                    joint->motor.index, runtime->enabled, runtime->disable_unconfirmed);
             return -1;
         }
         joint->aux_enabled = runtime->mit_aux_enabled;
@@ -1564,7 +1860,7 @@ static int console_scale_capture(joint_group_control *group, double *q_model)
     for (size_t i = 0; i < group->count; ++i) {
         sent_us[i] = monotonic_time_us();
         if (stop_requested || sent_us[i] >= deadline_us ||
-            state->motors[group->members[i].slot].enabled ||
+            motor_may_be_enabled(&state->motors[group->members[i].slot]) ||
             console_joint_send(group, i, false) != 0) {
             fprintf(stderr, "joint_scale_teach: probe aborted index=%02zu\n", 15u + i);
             return -1;
@@ -1731,8 +2027,8 @@ static int console_joint_scale_force_command(flash_state *state, int argc,
         return -1;
     }
     pthread_mutex_lock(&group->lock);
-    if (!group->scale_enabled || group->phase != JOINT_GROUP_HOLDING ||
-        group->pending || group->scale_force_active || group->scale_force_pending) {
+    if (!group->active || !group->scale_enabled || group->phase != JOINT_GROUP_HOLDING ||
+        group->pending || group->scale_phase != SCALE_PHASE_APPROACH) {
         pthread_mutex_unlock(&group->lock);
         printf("joint_scale_force: the arm must be holding at the approach point\n");
         return -1;
@@ -1743,13 +2039,12 @@ static int console_joint_scale_force_command(flash_state *state, int argc,
     if (ret == 0) {
         group->scale_force_n = force_n;
         group->scale_force_pending = true;
-        group->scale_force_active = false;
-        group->scale_phase = SCALE_PHASE_CONTACT;
     }
     pthread_mutex_unlock(&group->lock);
     if (ret != 0) return ret;
-    printf("joint_scale_force: moving to the taught contact and then applying "
-           "%.3f N downward continuously; use joint_scale_force_stop to retract\n",
+    printf("joint_scale_force: moving to the taught point, then ramping to "
+           "%.3f N downward (open loop, no position/velocity PI controller); "
+           "use joint_scale_force_stop to retract\n",
            force_n);
     return 0;
 }
@@ -1758,7 +2053,7 @@ static int console_joint_scale_force_stop_command(flash_state *state, int argc,
                                                   char **argv)
 {
     joint_group_control *group = state->joint_group;
-    int ret;
+    (void)argv;
 
     if (argc != 1) {
         printf("usage: joint_scale_force_stop\n");
@@ -1769,25 +2064,16 @@ static int console_joint_scale_force_stop_command(flash_state *state, int argc,
         return -1;
     }
     pthread_mutex_lock(&group->lock);
-    if (!group->scale_enabled || (!group->scale_force_active &&
-                                  !group->scale_force_pending)) {
+    if (!group->active || !group->scale_enabled || (!group->scale_force_pending &&
+        group->scale_phase != SCALE_PHASE_CONTACT && group->scale_phase != SCALE_PHASE_FORCE &&
+        group->scale_phase != SCALE_PHASE_GUARD)) {
         pthread_mutex_unlock(&group->lock);
         printf("joint_scale_force_stop: scale force is not active\n");
         return -1;
     }
-    ret = console_joint_store_request(
-        group, group->count, group->scale_approach, SCALE_CONTACT_DURATION_MS,
-        false, NULL, NULL, NULL);
-    if (ret == 0) {
-        group->scale_force_active = false;
-        group->scale_force_pending = false;
-        group->scale_retracting = true;
-        group->scale_phase = SCALE_PHASE_RETRACT;
-    }
+    group->scale_stop_requested = true;
     pthread_mutex_unlock(&group->lock);
-    if (ret != 0) return ret;
-    printf("joint_scale_force_stop: force disabled; retracting to the approach "
-           "point and holding there\n");
+    printf("joint_scale_force_stop: unload requested, then retract and hold at approach\n");
     return 0;
 }
 

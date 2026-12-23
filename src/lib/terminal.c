@@ -176,6 +176,8 @@ static int console_run_command(flash_state *state, int argc, char **argv)
             console_joint_stop(state);
         }
         console_joint_status(state);
+        if (strcmp(cmd, "joint_stop") == 0 && state->joint_group != NULL &&
+            state->joint_group->phase == JOINT_GROUP_FAILED) return -1;
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "?") == 0) {

@@ -34,7 +34,8 @@ static void console_print_help(bool chinese, bool verbose)
         printf("      repetitions=0 repeats until joint_stop; finite runs ramp out then hold qF(0).\n");
         printf("      joint_stop sends zero torque and disable to selected joints; support the mechanism.\n");
         printf("      joint_scale_teach: support and disable joints 15..21 first. Sends zero MIT frames, default lift 30 mm.\n");
-        printf("      joint_scale_force has no timeout; use joint_scale_force_stop to retract and hold.\n");
+        printf("      Scale force is open loop with damping, no position or velocity PI loop, no timeout.\n");
+        printf("      Use joint_scale_force_stop to unload, retract and hold. Motor en=? means unconfirmed.\n");
     }
     if (!verbose) {
         if (chinese) {
@@ -340,7 +341,7 @@ static void console_print_motors(const flash_state *state)
         const char *state_label = strcmp(motor_runtime_state(r), "unknown") == 0 ?
                                   "--" : motor_runtime_state(r);
         const char *online = r->online ? "Y" : "N";
-        const char *enabled = r->enabled ? "Y" : "N";
+        const char *enabled = r->disable_unconfirmed ? "?" : (r->enabled ? "Y" : "N");
         char fw_version[16];
         char config_version[16];
 
