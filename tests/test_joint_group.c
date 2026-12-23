@@ -982,7 +982,7 @@ static void test_scale_force(void)
     wait_scale(state, SCALE_PHASE_GUARD, 0);
     CHECK(console_run_command(state, 3, force) != 0);
     pthread_mutex_lock(&group->lock);
-    CHECK(group->reason[0] != '\0');
+    CHECK(!strcmp(group->reason, "tcp_below_taught_point"));
     pthread_mutex_unlock(&group->lock);
     CHECK(console_run_command(state, 1, release) == 0);
     wait_scale(state, SCALE_PHASE_RETRACT, 0);
@@ -1009,11 +1009,18 @@ static void test_scale_limits_and_rejection(void)
     double tcp[3] = {0};
     joint_group_member *joint = &group->members[0];
     CHECK(!console_scale_guard(group, tcp));
+    /* Lateral drift alone no longer cancels force, even above 15 mm.
+     * Vertical travel and speed still trip with the same XY offset. */
+    tcp[0] = 0.020;
+    tcp[1] = -0.025;
+    CHECK(!console_scale_guard(group, tcp));
     tcp[2] = -SCALE_MAX_SINK_M - 0.001;
     CHECK(!strcmp(console_scale_guard(group, tcp), "tcp_below_taught_point"));
+    tcp[2] = SCALE_MAX_RISE_M + 0.001;
+    CHECK(!strcmp(console_scale_guard(group, tcp), "tcp_above_taught_point"));
     tcp[2] = 0.0;
-    tcp[1] = SCALE_MAX_OFFSET_M + 0.001;
-    CHECK(!strcmp(console_scale_guard(group, tcp), "tcp_lateral_offset"));
+    tcp[1] = NAN;
+    CHECK(!strcmp(console_scale_guard(group, tcp), "invalid_tcp"));
     tcp[1] = 0.0;
     joint->reply.velocity = 0.6;
     CHECK(!strcmp(console_scale_guard(group, tcp), "scale_joint_speed"));

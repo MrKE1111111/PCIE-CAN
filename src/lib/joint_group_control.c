@@ -20,7 +20,7 @@
 #define SCALE_RAMP_US 500000u
 #define SCALE_UNLOAD_US 250000u
 #define SCALE_MAX_SINK_M 0.010
-#define SCALE_MAX_OFFSET_M 0.015
+#define SCALE_MAX_RISE_M 0.015
 #define SCALE_MAX_SPEED_RAD_S 0.5
 
 /* Initial viscous damping in N m s/rad, indices 15..21. Independent of
@@ -210,7 +210,7 @@ typedef struct joint_group_control
     double scale_command_n;
     double scale_release_n;
     uint64_t scale_ramp_us;
-    double scale_tcp[3];
+    double scale_contact_z_m;
     double scale_contact[ARM_DYNAMICS_CONTROLLED_JOINTS];
     double scale_approach[ARM_DYNAMICS_CONTROLLED_JOINTS];
 } joint_group_control;
@@ -874,17 +874,14 @@ static int console_scale_step(joint_group_control *group, uint64_t now,
     return result;
 }
 
-/* An uninstrumented scale cannot confirm contact. Bound free motion relative
- * to the taught TCP, including drift during unloading. This is a trip check,
- * not a position term in the commanded force. */
+/* Only vertical displacement from the taught TCP trips the position guard.
+ * Reject invalid coordinates on every axis during force and unloading. */
 static const char *console_scale_guard(const joint_group_control *group, const double p[3])
 {
-    const double dz = p[2] - group->scale_tcp[2];
-    const double xy = hypot(p[0] - group->scale_tcp[0], p[1] - group->scale_tcp[1]);
-    if (!isfinite(dz) || !isfinite(xy)) return "invalid_tcp";
+    const double dz = p[2] - group->scale_contact_z_m;
+    if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(dz)) return "invalid_tcp";
     if (dz < -SCALE_MAX_SINK_M) return "tcp_below_taught_point";
-    if (dz > SCALE_MAX_OFFSET_M) return "tcp_above_taught_point";
-    if (xy > SCALE_MAX_OFFSET_M) return "tcp_lateral_offset";
+    if (dz > SCALE_MAX_RISE_M) return "tcp_above_taught_point";
     for (size_t i = 0; i < group->count; i++) {
         const joint_group_member *joint = &group->members[i];
         if (fabs(joint->reply.velocity) > fmin(SCALE_MAX_SPEED_RAD_S,
@@ -1475,7 +1472,7 @@ static int console_joint_submit_extended(flash_state *state, const char *config_
         }
         group->scale_enabled = true;
         group->scale_phase = SCALE_PHASE_APPROACH;
-        memcpy(group->scale_tcp, g_scale_teach.tcp_position, sizeof(group->scale_tcp));
+        group->scale_contact_z_m = g_scale_teach.tcp_position[2];
         memcpy(group->scale_contact, g_scale_teach.q_contact + 15u,
                sizeof(group->scale_contact));
         memcpy(group->scale_approach, g_scale_teach.q_approach,
