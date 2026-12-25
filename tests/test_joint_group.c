@@ -716,7 +716,7 @@ static void test_group_recording(size_t count)
     CHECK(joint_feedback_csv_start(directory, "test", count, indices, &path) != 0);
     CHECK(console_joint_submit(state, config, "test", count, delta, 30u, true) == 0);
     wait_phase(state, JOINT_GROUP_HOLDING);
-    usleep(10000);
+    usleep(count == 1u ? 300000 : 10000);
     atomic_store(&drop_index, 15);
     wait_phase(state, JOINT_GROUP_FAILED);
     console_joint_stop(state);
@@ -727,18 +727,29 @@ static void test_group_recording(size_t count)
     char line[4096];
     CHECK(fgets(line, sizeof(line), input));
     CHECK(strstr(line, ",trajectory_acc_rad_s2,") && !strstr(line, ",acceleration_rad_s2,"));
-    CHECK(strstr(line, ",wake_late_us,compute_us,send_us\n"));
-    size_t rows = 0, invalid_rows = 0;
+    CHECK(strstr(line, ",wake_late_us,compute_us,send_us,control_velocity_rad_s,"));
+    CHECK(strstr(line, ",hold_zero_velocity,hold_integral_frozen,pid_torque_nm,"));
+    CHECK(strstr(line, ",gravity_torque_nm,force_torque_nm,torque_unclamped_nm,integral_limited\n"));
+    size_t rows = 0, invalid_rows = 0, corrected_rows = 0;
     while (fgets(line, sizeof(line), input)) {
         char *cursor = line;
-        char *columns[40];
-        for (size_t i = 0; i < 40; i++) {
+        char *columns[48];
+        for (size_t i = 0; i < 48; i++) {
             columns[i] = strsep(&cursor, ",");
             CHECK(columns[i] != NULL);
         }
         CHECK(cursor == NULL);
         CHECK(strtoul(columns[1], NULL, 10) == indices[rows % count]);
         CHECK(strtoull(columns[0], NULL, 10) <= strtoull(columns[4], NULL, 10));
+        CHECK(isfinite(strtod(columns[40], NULL)));
+        CHECK(strtoul(columns[41], NULL, 10) <= 1u);
+        CHECK(strtoul(columns[42], NULL, 10) <= 1u);
+        if (!strcmp(columns[41], "1")) {
+            CHECK(strtod(columns[40], NULL) == 0.0);
+            CHECK(fabs(strtod(columns[13], NULL)) > 0.0); /* Raw quantized value remains. */
+            corrected_rows++;
+        }
+        CHECK(fabs(strtod(columns[21], NULL)) <= strtod(columns[23], NULL) + 1e-5);
         if (!strcmp(columns[34], "0")) {
             invalid_rows++;
             CHECK(!strcmp(columns[35], "feedback_timeout"));
@@ -746,6 +757,7 @@ static void test_group_recording(size_t count)
         rows++;
     }
     CHECK(fclose(input) == 0 && rows == result.rows);
+    if (count == 1u) CHECK(corrected_rows > 5u);
     CHECK(invalid_rows == count || (invalid_rows == 0 && result.dropped_frames > 0));
     CHECK(unlink(result.path) == 0 && rmdir(directory) == 0 && unlink(config) == 0);
     destroy_fixture(state);
@@ -966,6 +978,8 @@ static void test_scale_force(void)
     for (size_t i = 0; i < 7; ++i) {
         double expected = gravity[i] - 5.0 * jac[14+i] - scale_damping[i] * sample[i].reply.velocity;
         CHECK(fabs(sample[i].torque - expected) < 1e-5 && sample[i].target_velocity == 0.0);
+        CHECK(!sample[i].hold_zero_velocity && !sample[i].hold_integral_frozen);
+        CHECK(sample[i].control_velocity == sample[i].reply.velocity);
     }
     CHECK(console_run_command(state, 1, release) == 0);
     usleep(60000);
@@ -1055,6 +1069,72 @@ static void test_scale_limits_and_rejection(void)
     destroy_fixture(state);
 }
 
+static void test_holding_pid_and_total_limit(void)
+{
+    flash_state *state = fixture();
+    joint_group_control *group = console_joint_load_group(state, "config/joint_groups.csv", "left_arm");
+    CHECK(group != NULL);
+    joint_group_member *joint = &group->members[0];
+    joint->reply = (bxi_motor_reply){.position=0.0f, .velocity=-0.0109901428f};
+    joint->integral = 1.2;
+    /* Moving path is exactly the existing shared PID when feedforward is zero. */
+    double expected_i=joint->integral, expected_v=0;
+    float expected=console_control_torque(&joint->control,&joint->reply,
+                         .05,.01,.001,&expected_i,&expected_v);
+    joint->feedback_us=1000000u;
+    console_joint_position_torque(joint,false,.05,.01,.001,0);
+    CHECK(fabs(joint->torque-expected)<1e-6);
+    CHECK(joint->integral==expected_i && joint->target_velocity==expected_v);
+    CHECK(!joint->hold_filter.zero_velocity);
+    double retained=0;
+    for (unsigned int ms=0; ms<=1000; ++ms) {
+        joint->feedback_us=2000000u+ms*1000u;
+        console_joint_position_torque(joint,true,0,0,.001,2.0);
+        CHECK(joint->reply.velocity==-0.0109901428f); /* Raw feedback is unchanged. */
+        if (ms==200) retained=joint->integral;
+        if (ms>=200) {
+            CHECK(joint->hold_filter.zero_velocity && joint->hold_filter.integral_frozen);
+            CHECK(joint->control_velocity==0.0 && joint->target_velocity==0.0);
+            CHECK(joint->integral==retained); /* Retain load support, never zero it. */
+            CHECK(fabs(joint->torque-(retained+2.0))<1e-6);
+        }
+    }
+    joint->feedback_us+=1000;
+    console_joint_position_torque(joint,false,0,.001,.001,2.0);
+    CHECK(!joint->hold_filter.zero_velocity && !joint->hold_filter.integral_frozen);
+    CHECK(joint->control_velocity==joint->reply.velocity);
+
+    joint->reply.velocity=0;
+    joint->integral=0;
+    joint->feedback_us+=1000;
+    console_joint_position_torque(joint,false,1.0,0,.01,14.0);
+    CHECK(fabs(joint->torque-15.0)<1e-6 && joint->integral_limited);
+    CHECK(joint->integral==0); /* Gravity consumes most of the torque budget. */
+    joint->integral=2.0;
+    joint->feedback_us+=1000;
+    console_joint_position_torque(joint,false,-1.0,0,.01,30.0);
+    CHECK(fabs(joint->torque-15.0)<1e-6);
+    CHECK(joint->integral<2.0 && !joint->integral_limited); /* Allow unwinding. */
+    joint->integral=0;
+    joint->feedback_us+=1000;
+    console_joint_position_torque(joint,false,-1.0,0,.01,-14.0);
+    CHECK(fabs(joint->torque+15.0)<1e-6 && joint->integral_limited);
+    CHECK(joint->integral==0);
+    joint->wire_limits.t_min=-4.0f; joint->wire_limits.t_max=4.0f;
+    joint->feedback_us+=1000;
+    console_joint_position_torque(joint,false,0,0,.001,6.0);
+    CHECK(joint->torque==4.0f); /* The tighter wire limit also remains active. */
+
+    joint->hold_filter.zero_velocity=joint->hold_filter.integral_frozen=true;
+    joint->reply.velocity=-0.0109901428f;
+    CHECK(console_scale_torque(joint,0,1.0,0.0)==0);
+    CHECK(!joint->hold_filter.zero_velocity && !joint->hold_filter.integral_frozen);
+    CHECK(joint->integral==0.0 && joint->control_velocity==joint->reply.velocity);
+    CHECK(fabs(joint->torque-(1.0-scale_damping[0]*joint->reply.velocity))<1e-6);
+    console_joint_free(group);
+    destroy_fixture(state);
+}
+
 int main(void)
 {
     const size_t counts[] = {1u, 3u, 7u, 11u};
@@ -1063,7 +1143,9 @@ int main(void)
     unsetenv("BXI_HW_CONTROL_CPU");
     unsetenv("BXI_HW_CONTROL_RT_PRIO");
     unsetenv("BXI_HW_MLOCK");
+    unsetenv("BXI_PINOCCHIO_GRAVITY");
 
+    test_holding_pid_and_total_limit();
     test_scale_teach();
     test_disable_confirmation();
     test_scale_limits_and_rejection();

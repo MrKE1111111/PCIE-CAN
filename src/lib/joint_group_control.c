@@ -6,6 +6,7 @@
 #include "joint_fourier.h"
 #include "joint_fourier_csv.h"
 #include "joint_feedback_csv.h"
+#include "joint_hold.h"
 #include <stdarg.h>
 #include "arm_dynamics.h"
 
@@ -119,6 +120,13 @@ typedef struct
     uint64_t integrated_us;
     uint64_t logged_feedback_us;
     double integral;
+    joint_hold_filter hold_filter;
+    double control_velocity;
+    double pid_torque;
+    double gravity_torque;
+    double force_torque;
+    double torque_unclamped;
+    bool integral_limited;
     double target_velocity;
     float torque;
     double error_squared_sum;
@@ -136,6 +144,9 @@ typedef struct
     double trajectory_acceleration;
     double target_velocity;
     double torque;
+    double control_velocity;
+    bool hold_zero_velocity;
+    bool hold_integral_frozen;
     double rms_error;
     double max_error;
     uint64_t feedback_us;
@@ -674,6 +685,8 @@ static int console_joint_prepare_trajectory(joint_group_control *group)
         memset(&group->cycle_info, 0, sizeof(group->cycle_info));
     }
     group->phase = JOINT_GROUP_MOVING;
+    for (size_t i = 0u; i < group->count; ++i)
+        joint_hold_reset(&group->members[i].hold_filter);
     group->trajectory_id++;
     pthread_mutex_unlock(&group->lock);
     return 2;
@@ -704,6 +717,9 @@ static void console_joint_publish(joint_group_control *group, const console_rt_t
             .trajectory_acceleration = group->acceleration[i],
             .target_velocity = joint->target_velocity,
             .torque = joint->torque,
+            .control_velocity = joint->control_velocity,
+            .hold_zero_velocity = joint->hold_filter.zero_velocity,
+            .hold_integral_frozen = joint->hold_filter.integral_frozen,
             .rms_error = joint->samples != 0u ? sqrt(joint->error_squared_sum / joint->samples) : 0.0,
             .max_error = joint->error_max,
             .feedback_us = joint->feedback_us,
@@ -766,6 +782,14 @@ static void console_joint_log_feedback(joint_group_control *group, uint64_t now,
         sample->torque_limit = joint->control.max_torque;
         sample->velocity_limit = joint->control.max_velocity;
         sample->feedback_fresh = joint->feedback_us != joint->logged_feedback_us;
+        sample->control_velocity = joint->control_velocity;
+        sample->hold_zero_velocity = joint->hold_filter.zero_velocity;
+        sample->hold_integral_frozen = joint->hold_filter.integral_frozen;
+        sample->pid_torque = joint->pid_torque;
+        sample->gravity_torque = joint->gravity_torque;
+        sample->force_torque = joint->force_torque;
+        sample->torque_unclamped = joint->torque_unclamped;
+        sample->integral_limited = joint->integral_limited;
     }
     if (joint_feedback_csv_record(group->name, group->count, &context, group->telemetry)) {
         for (size_t i = 0; i < group->count; i++) group->members[i].logged_feedback_us = group->members[i].feedback_us;
@@ -894,7 +918,15 @@ static const char *console_scale_guard(const joint_group_control *group, const d
 static int console_scale_torque(joint_group_member *joint, size_t i,
                                  double gravity, double force)
 {
+    /* Force/unload keeps its existing raw-velocity viscous damping path. */
+    joint_hold_reset(&joint->hold_filter);
+    joint->control_velocity = joint->reply.velocity;
+    joint->pid_torque = 0.0;
+    joint->gravity_torque = gravity;
+    joint->force_torque = force;
+    joint->integral_limited = false;
     const double total = gravity + force - scale_damping[i] * joint->reply.velocity;
+    joint->torque_unclamped = total;
     const double limit = fmin(joint->control.max_torque,
                               fmin(-joint->wire_limits.t_min, joint->wire_limits.t_max));
     if (!isfinite(total) || fabs(total) > limit) return -1;
@@ -902,6 +934,53 @@ static int console_scale_torque(joint_group_member *joint, size_t i,
     joint->target_velocity = 0.0;
     joint->integral = 0.0;
     return 0;
+}
+
+/* Extend group position control without rewriting the shared single-motor PID.
+ * Apply one filtered velocity to BOTH position D and speed PI; preserve raw
+ * feedback for logging, hard limits and force mode. */
+static void console_joint_position_torque(joint_group_member *joint, bool holding,
+                                          double target, double velocity,
+                                          double dt, double gravity)
+{
+    bxi_motor_reply control_reply = joint->reply;
+    const double limit = fmin(joint->control.max_torque,
+                              fmin(-joint->wire_limits.t_min, joint->wire_limits.t_max));
+    const double previous_integral = joint->integral;
+    double candidate_integral = previous_integral;
+    if (!isfinite(gravity) || !isfinite(limit) || limit <= 0.0) {
+        joint->torque = NAN; /* Let the worker's existing fault path stop the group. */
+        return;
+    }
+    control_reply.velocity = (float)joint_hold_velocity(&joint->hold_filter, holding,
+        target, velocity, joint->reply.position, joint->reply.velocity,
+        ((double)joint->wire_limits.p_max - joint->wire_limits.p_min) / 65535.0,
+        ((double)joint->wire_limits.v_max - joint->wire_limits.v_min) / 4095.0,
+        joint->feedback_us);
+    joint->control_velocity = control_reply.velocity;
+    double pid = console_control_torque(&joint->control, &control_reply,
+        target, velocity, dt, &candidate_integral, &joint->target_velocity);
+    const double proportional = joint->control.gains.velocity_kp *
+                                (joint->target_velocity - control_reply.velocity);
+    joint->integral_limited = false;
+    if (joint->hold_filter.integral_frozen) {
+        candidate_integral = previous_integral;
+    } else if ((pid + gravity > limit && candidate_integral > previous_integral) ||
+               (pid + gravity < -limit && candidate_integral < previous_integral)) {
+        /* Reject only updates that push the FINAL output further into
+         * saturation. Opposite updates remain available to unwind it. */
+        candidate_integral = previous_integral;
+        joint->integral_limited = true;
+    }
+    if (joint->hold_filter.integral_frozen || joint->integral_limited)
+        pid = fmin(fmax(proportional + candidate_integral,
+                        -joint->control.max_torque), joint->control.max_torque);
+    joint->integral = candidate_integral;
+    joint->pid_torque = pid;
+    joint->gravity_torque = gravity;
+    joint->force_torque = 0.0;
+    joint->torque_unclamped = pid + gravity;
+    joint->torque = (float)fmin(fmax(joint->torque_unclamped, -limit), limit);
 }
 
 /* A queued TX is not evidence of a state change. First stop every member,
@@ -1227,15 +1306,11 @@ static void *console_joint_worker(void *argument)
                         break;
                     }
                 } else {
-                    joint->torque = console_control_torque(&joint->control, &joint->reply,
+                    console_joint_position_torque(joint,
+                        group->phase == JOINT_GROUP_HOLDING && !group->cycling &&
+                        (!group->fourier_active || group->fourier_info.stage == JOINT_FOURIER_HOLD),
                         group->position[i], group->velocity[i], dt,
-                        &joint->integral, &joint->target_velocity);
-                    if (group->pinocchio_gravity) {
-                        const double wire_limit = fmin(-joint->wire_limits.t_min,
-                                                       joint->wire_limits.t_max);
-                        const double total = (double)joint->torque + gravity_torque[i];
-                        joint->torque = (float)fmin(fmax(total, -wire_limit), wire_limit);
-                    }
+                        group->pinocchio_gravity ? gravity_torque[i] : 0.0);
                 }
                 group->telemetry[i].control_updated = true;
                 group->telemetry[i].control_dt_us = (uint64_t)llround(dt * 1000000.0);
@@ -1703,6 +1778,13 @@ static void console_joint_status(const flash_state *state)
                s->rms_error, s->max_error,
                s->feedback_us != 0u && now >= s->feedback_us ? (now - s->feedback_us) / 1000.0 : -1.0);
     }
+    printf("\n  Holding control (raw vel_rad_s above is unchanged)\n");
+    printf("%-6s %16s %12s %12s\n", "index", "control_vel", "zero_vel", "I_frozen");
+    for (size_t i = 0u; i < group->count; i++) {
+        const joint_group_status *s = &snapshot[i];
+        printf("%02u     %16.6f %12u %12u\n", group->members[i].motor.index,
+               s->control_velocity, s->hold_zero_velocity, s->hold_integral_frozen);
+    }
     free(snapshot);
 }
 
@@ -2135,6 +2217,17 @@ static int console_joint_feedback_start(flash_state *state, const char *name)
             "units=rad,rad/s,Nm,microseconds\n"
             "payload=unspecified\n",
             name, group->count, CONSOLE_CONTROL_PERIOD_US);
+    fprintf(metadata, "holding_filter=group_position_hold_only\n"
+            "holding_settle_us=%u\n"
+            "holding_position_span_counts=2\n"
+            "holding_release_displacement_counts=3\n"
+            "holding_integral_enter_rad=%.12g\n"
+            "holding_integral_exit_rad=%.12g\n"
+            "raw_velocity=unmodified_MIT_feedback\n"
+            "control_velocity=separate_holding_zero_correction\n"
+            "total_torque_limit=min_control_and_wire\n",
+            JOINT_HOLD_SETTLE_US, JOINT_HOLD_INTEGRAL_ENTER_RAD,
+            JOINT_HOLD_INTEGRAL_EXIT_RAD);
     fprintf(metadata, "order,index,bus,id,type,name,position_kp,position_kd,velocity_kp,velocity_ki,torque_limit,velocity_limit\n");
     for (size_t i = 0; i < group->count; i++) {
         joint_group_member *member = &group->members[i];

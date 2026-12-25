@@ -50,6 +50,7 @@ add_executable(motor_console
   ./src/lib/joint_cycle.c
   ./src/lib/joint_fourier.c
   ./src/lib/joint_fourier_csv.c
+  ./src/lib/joint_hold.c
 )
 target_compile_definitions(motor_console PRIVATE
   FEEDBACK_CSV_DIRECTORY="${CMAKE_CURRENT_SOURCE_DIR}/feedback"
@@ -108,7 +109,8 @@ if(BUILD_TESTING)
 
   add_executable(test_joint_group tests/test_joint_group.c src/lib/joint_trajectory.c src/lib/joint_cycle.c
     src/lib/joint_fourier.c src/lib/joint_fourier_csv.c
-    src/lib/bxi_motor_comm.c src/lib/feedback_csv.c src/lib/joint_feedback_csv.c src/lib/console_rt.c)
+    src/lib/bxi_motor_comm.c src/lib/feedback_csv.c src/lib/joint_feedback_csv.c src/lib/console_rt.c
+    src/lib/joint_hold.c)
   target_compile_definitions(test_joint_group PRIVATE ELF3_URDF="${ELF3_URDF}")
   target_link_libraries(test_joint_group PRIVATE arm_dynamics pthread m)
   set_target_properties(test_joint_group PROPERTIES LINKER_LANGUAGE CXX)
@@ -124,4 +126,8 @@ if(BUILD_TESTING)
   target_compile_definitions(test_arm_dynamics PRIVATE ELF3_URDF="${ELF3_URDF}")
   target_link_libraries(test_arm_dynamics PRIVATE arm_dynamics)
   add_test(NAME arm_dynamics COMMAND test_arm_dynamics)
+
+  add_executable(test_joint_hold tests/test_joint_hold.c src/lib/joint_hold.c)
+  target_link_libraries(test_joint_hold PRIVATE m)
+  add_test(NAME joint_hold COMMAND test_joint_hold)
 endif()

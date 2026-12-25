@@ -51,7 +51,7 @@ static int write_frame(const joint_feedback_context *context, const joint_feedba
             "%" PRIu64 ",%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ","
             "%s,%s,%s,%" PRIu64 ",%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,"
             "%u,%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%d,%u,%s,%zu,"
-            "%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+            "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%.9g,%u,%u,%.9g,%.9g,%.9g,%.9g,%u\n",
             sample->feedback_us, sample->index, sample->bus, sample->id,
             context->control_us, context->control_cycle, context->trajectory_id, context->elapsed_us,
             context->mode, context->phase, context->stage, context->completed_cycles,
@@ -62,7 +62,10 @@ static int write_frame(const joint_feedback_context *context, const joint_feedba
             torque_saturated, velocity_saturated, sample->feedback_fresh, sample->control_updated,
             age_us, sample->control_dt_us, context->loop_dt_us, context->overruns,
             sample->send_status, context->valid, context->reason, dropped,
-            context->wake_late_us, context->compute_us, context->send_us);
+            context->wake_late_us, context->compute_us, context->send_us,
+            sample->control_velocity, sample->hold_zero_velocity,
+            sample->hold_integral_frozen, sample->pid_torque, sample->gravity_torque,
+            sample->force_torque, sample->torque_unclamped, sample->integral_limited);
         if (result < 0) return -1;
         recording.rows++;
     }
@@ -146,7 +149,9 @@ int joint_feedback_csv_start(const char *directory, const char *group, size_t co
               "target_vel_rad_s,torque_cmd_nm,integral_nm,torque_limit_nm,velocity_limit_rad_s,"
               "torque_saturated,velocity_saturated,feedback_fresh,control_updated,feedback_age_us,"
               "control_dt_us,loop_dt_us,overruns,send_status,valid,reason,logger_dropped_frames,"
-              "wake_late_us,compute_us,send_us\n",
+              "wake_late_us,compute_us,send_us,control_velocity_rad_s,hold_zero_velocity,"
+              "hold_integral_frozen,pid_torque_nm,gravity_torque_nm,force_torque_nm,"
+              "torque_unclamped_nm,integral_limited\n",
               recording.output) == EOF || fflush(recording.output) != 0) {
         error = errno ? errno : EIO;
         goto fail;

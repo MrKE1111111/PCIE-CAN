@@ -45,6 +45,14 @@ typedef struct {
     bool feedback_fresh;
     bool control_updated;
     int send_status; /* 1: success, -1: failed, 0: not attempted. */
+    double control_velocity; /* Raw velocity above is retained for diagnosis. */
+    bool hold_zero_velocity;
+    bool hold_integral_frozen;
+    double pid_torque;
+    double gravity_torque;
+    double force_torque;
+    double torque_unclamped;
+    bool integral_limited; /* Feedforward-aware anti-windup rejected an update. */
 } joint_feedback_sample;
 
 typedef struct {
